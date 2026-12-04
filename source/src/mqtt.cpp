@@ -291,7 +291,7 @@ namespace Mqtt
     // OTA validation functions (clearOtaPendingState is public, declared in mqtt.h)
     static void _otaValidationTask(void* parameter);
     static void _checkPendingOtaValidation();
-    static void _publishOtaStatus(const char* jobId, const char* status, const char* reason,
+    static bool _publishOtaStatus(const char* jobId, const char* status, const char* reason,
                                   bool withDiagnostics = false, uint8_t attemptsMade = 0);
 
     // Publishing functions
@@ -3805,9 +3805,9 @@ namespace Mqtt
         prefs.end();
     }
 
-    static void _publishOtaStatus(const char* jobId, const char* status, const char* reason,
+    static bool _publishOtaStatus(const char* jobId, const char* status, const char* reason,
                                   bool withDiagnostics, uint8_t attemptsMade) {
-        if (!jobId || !status || !reason) return;
+        if (!jobId || !status || !reason) return false;
 
         char partialTopic[MQTT_TOPIC_BUFFER_SIZE];
         snprintf(partialTopic, sizeof(partialTopic), "jobs/%s/update", jobId);
@@ -3870,9 +3870,10 @@ namespace Mqtt
 
         if (_publishJsonStreaming(doc, fullTopic)) {
             LOG_DEBUG("Published OTA status '%s' for job %s", status, jobId);
-        } else {
-            LOG_ERROR("Failed to publish OTA status '%s' for job %s", status, jobId);
+            return true;
         }
+        LOG_ERROR("Failed to publish OTA status '%s' for job %s", status, jobId);
+        return false;
     }
 
     static void _checkPendingOtaValidation() {
@@ -3916,8 +3917,8 @@ namespace Mqtt
         }
     }
 
-    // Every outcome ends the pending state; the caller clears it once
-    static void _validateOtaUpdate() {
+    // Returns false when there is no terminal status to report; the caller clears the pending state
+    static bool _validateOtaUpdate(const char* &status, const char* &reason) {
         LOG_INFO("OTA validation task started - monitoring stability for %d seconds", OTA_VALIDATION_TIMEOUT / 1000);
         
         uint64_t validationStartTime = millis64();
@@ -3937,7 +3938,7 @@ namespace Mqtt
         Preferences prefs;
         if (!prefs.begin(PREFERENCES_NAMESPACE_MQTT, true)) {
             LOG_ERROR("Failed to open preferences for SHA256 validation");
-            return;
+            return false;
         }
         
         char expectedSha256[SHA256_HEX_BUFFER_SIZE];
@@ -3947,29 +3948,57 @@ namespace Mqtt
 
         if (!RollbackLogic::isValidSha256Hex(expectedSha256)) {
             LOG_ERROR("Invalid expected SHA256 in preferences (length: %d)", strlen(expectedSha256));
-            return;
+            return false;
         }
 
         char currentSha256[SHA256_HEX_BUFFER_SIZE];
         if (!getRunningPartitionSha256(currentSha256, sizeof(currentSha256))) {
             LOG_ERROR("Failed to get current partition description");
-            return;
+            return false;
         }
 
         // Compare SHA256 hashes
         if (!RollbackLogic::sha256HexEquals(expectedSha256, currentSha256)) {
             LOG_ERROR("OTA validation failed - SHA256 mismatch (expected: %s, current: %s) - firmware rolled back", expectedSha256, currentSha256);
-            _publishOtaStatus(_otaCurrentJobId, "FAILED", "sha256_mismatch_firmware_rollback");
-            return;
+            status = "FAILED";
+            reason = "sha256_mismatch_firmware_rollback";
+            return true;
         }
-        
+
         LOG_INFO("OTA validation successful - SHA256 verified: %s", currentSha256);
-        _publishOtaStatus(_otaCurrentJobId, "SUCCEEDED", "validated after successful boot and stability period");
-        LOG_INFO("OTA update completed and validated successfully");
+        status = "SUCCEEDED";
+        reason = "validated after successful boot and stability period";
+        return true;
+    }
+
+    // The job stays IN_PROGRESS on AWS until this report lands, so one lost to an MQTT
+    // outage at the end of the validation window would surface as TIMED_OUT on a meter
+    // already running the new firmware. Retry until published or the job has timed out
+    // on AWS anyway. The task stays alive meanwhile, so the _otaValidationTaskHandle
+    // guards in _handleSingleJobExecution keep the job from being re-evaluated as
+    // REJECTED (already_up_to_date) and keep _otaCurrentJobId from being overwritten.
+    // A reboot before it lands keeps the persisted pending state, and the next boot
+    // validates and reports again. Retries wait for the MQTT task's own connection fact:
+    // polling the client from this task while it reconnects would race the TLS handshake.
+    static bool _reportOtaFinalStatus(const char* status, const char* reason) {
+        const uint32_t maxAttempts = OTA_FINAL_STATUS_RETRY_WINDOW / OTA_FINAL_STATUS_RETRY_INTERVAL;
+        for (uint32_t attempt = 0; attempt <= maxAttempts; attempt++) {
+            if (attempt == 0 || _lastConnectedState) {
+                if (_publishOtaStatus(_otaCurrentJobId, status, reason)) return true;
+                if (attempt == 0) LOG_WARNING("OTA status '%s' for job %s not published, retrying once MQTT is back", status, _otaCurrentJobId);
+            }
+            delay(OTA_FINAL_STATUS_RETRY_INTERVAL);
+        }
+        LOG_ERROR("Giving up on OTA status '%s' for job %s: the job has timed out on AWS", status, _otaCurrentJobId);
+        return false;
     }
 
     static void _otaValidationTask(void* parameter) {
-        _validateOtaUpdate();
+        const char* status = nullptr;
+        const char* reason = nullptr;
+        if (_validateOtaUpdate(status, reason) && _reportOtaFinalStatus(status, reason)) {
+            LOG_INFO("OTA update completed and reported as %s", status);
+        }
         clearOtaPendingState();
         _otaValidationTaskHandle = nullptr;
         vTaskDelete(nullptr);

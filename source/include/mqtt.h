@@ -71,6 +71,8 @@
 #define OTA_VALIDATION_TASK_PRIORITY 2
 #define OTA_VALIDATION_TIMEOUT (5 * 60 * 1000) // Stable operation before marking OTA as successful
 #define OTA_VALIDATION_CHECK_INTERVAL (10 * 1000) // Check periodically during validation period
+#define OTA_FINAL_STATUS_RETRY_INTERVAL (15 * 1000) // Retry a terminal job status lost to an MQTT outage
+#define OTA_FINAL_STATUS_RETRY_WINDOW (60 * 60 * 1000) // Matches the jobs' inProgressTimeoutInMinutes, after which AWS marks them TIMED_OUT
 #define MQTT_PREFERENCES_OTA_JOB_ID_KEY "ota_job_id"
 #define MQTT_PREFERENCES_OTA_PENDING_KEY "ota_pending"
 #define MQTT_PREFERENCES_OTA_EXPECTED_SHA256_KEY "ota_sha256" // Expected firmware SHA256 for validation
