@@ -67,12 +67,19 @@ namespace CustomWifi
   static bool _taskShouldRun = false;
   static bool _eventsEnabled = false;
   
-  // New credentials storage for async switching
-  // To be safe, we should create mutexes around these since they are accessed via a public method
-  // But since they are seldom written and read, we can avoid the complexity for now
   static char _pendingSSID[WIFI_SSID_BUFFER_SIZE] = {0};
   static char _pendingPassword[WIFI_PASSWORD_BUFFER_SIZE] = {0};
   static bool _hasPendingCredentials = false;
+
+  // Static-IP configuration submitted with the credentials (setup page advanced
+  // section). Saved and applied by the WiFi task only after the credential write
+  // succeeds, so a rejected write cannot leave a half-provisioned network config.
+  static WifiConfiguration _pendingNetworkConfig;
+  static bool _hasPendingNetworkConfig = false;
+
+  // Guards the credential + network-config handoff between the web-server task and
+  // the WiFi task. A second submission is rejected while one is still queued.
+  static SemaphoreHandle_t _pendingCredentialsMutex = nullptr;
 
   // Outcome of the last credential write. setCredentials() returns the moment the request
   // is queued, so the HTTP response is sent before the write is even attempted; the status
@@ -204,6 +211,7 @@ namespace CustomWifi
   static void _applyNetworkConfiguration();
   static bool _validateJsonConfiguration(JsonDocument &jsonDocument, bool partial);
   static bool _validateConfiguration(const WifiConfiguration &config);
+  static bool _configuredSubnet(const char *ip, const char *subnet, WifiProvisioning::Subnet &out);
   static void _serviceStaticIpHealth(bool internetReachable);
   static uint8_t _getStaticBootFails();
   static void _setStaticBootFails(uint8_t count);
@@ -285,6 +293,7 @@ namespace CustomWifi
     WiFi.onEvent(_onWiFiEvent);
 
     if (!createMutexIfNeeded(&_mdnsMutex)) return false;
+    if (!createMutexIfNeeded(&_pendingCredentialsMutex)) return false;
 
     // Start WiFi connection task
     _startWifiTask();
@@ -768,6 +777,38 @@ namespace CustomWifi
     // (confirmed via zero telemetry Lambda invocations, ever, on real Home devices).
   }
 
+  // Takes the queued credential submission, including any setup static-IP config,
+  // as one consistent snapshot. The WiFi task owns the pending slot afterwards.
+  static bool _takePendingCredentials(char *ssid, size_t ssidSize,
+                                      char *password, size_t passwordSize,
+                                      WifiConfiguration &networkConfig,
+                                      bool &hasNetworkConfig)
+  {
+    if (!acquireMutex(&_pendingCredentialsMutex))
+    {
+      LOG_ERROR("Failed to lock the pending WiFi credentials");
+      return false;
+    }
+
+    if (!_hasPendingCredentials)
+    {
+      releaseMutex(&_pendingCredentialsMutex);
+      return false;
+    }
+
+    snprintf(ssid, ssidSize, "%s", _pendingSSID);
+    snprintf(password, passwordSize, "%s", _pendingPassword);
+    hasNetworkConfig = _hasPendingNetworkConfig;
+    if (hasNetworkConfig) networkConfig = _pendingNetworkConfig;
+
+    _hasPendingCredentials = false;
+    _hasPendingNetworkConfig = false;
+    memset(_pendingSSID, 0, sizeof(_pendingSSID));
+    memset(_pendingPassword, 0, sizeof(_pendingPassword));
+    releaseMutex(&_pendingCredentialsMutex);
+    return true;
+  }
+
   static void _wifiConnectionTask(void *parameter)
   {
     LOG_DEBUG("WiFi task started");
@@ -948,17 +989,24 @@ namespace CustomWifi
 
         if (notificationValue & WIFI_EVENT_NEW_CREDENTIALS)
         {
-          if (_hasPendingCredentials)
+          char pendingSSID[WIFI_SSID_BUFFER_SIZE];
+          char pendingPassword[WIFI_PASSWORD_BUFFER_SIZE];
+          WifiConfiguration pendingNetworkConfig;
+          bool hasPendingNetworkConfig = false;
+
+          if (_takePendingCredentials(pendingSSID, sizeof(pendingSSID),
+                                      pendingPassword, sizeof(pendingPassword),
+                                      pendingNetworkConfig, hasPendingNetworkConfig))
           {
-            LOG_INFO("Processing new WiFi credentials for SSID: %s", _pendingSSID);
+            LOG_INFO("Processing new WiFi credentials for SSID: %s", pendingSSID);
             _resetOutageLog();
 
             // Save new credentials to NVS using esp_wifi_set_config() directly
             // This stores credentials WITHOUT triggering a connection attempt,
             // which avoids heap corruption when restarting immediately after
             wifi_config_t wifi_config = {};
-            snprintf((char*)wifi_config.sta.ssid, sizeof(wifi_config.sta.ssid), "%s", _pendingSSID);
-            snprintf((char*)wifi_config.sta.password, sizeof(wifi_config.sta.password), "%s", _pendingPassword);
+            snprintf((char*)wifi_config.sta.ssid, sizeof(wifi_config.sta.ssid), "%s", pendingSSID);
+            snprintf((char*)wifi_config.sta.password, sizeof(wifi_config.sta.password), "%s", pendingPassword);
             _applyApSelectionPolicy(wifi_config);
 
             // Stop any association in flight FIRST. ESP-IDF rejects esp_wifi_set_config()
@@ -981,9 +1029,6 @@ namespace CustomWifi
 
             if (err != ESP_OK) {
               LOG_ERROR("Failed to save WiFi credentials: %s", esp_err_to_name(err));
-              memset(_pendingSSID, 0, sizeof(_pendingSSID));
-              memset(_pendingPassword, 0, sizeof(_pendingPassword));
-              _hasPendingCredentials = false;
               // Record it so the caller can find out. setCredentials() returns as soon as
               // the request is queued, so the HTTP 200 has already gone out by now and this
               // is the only way the user learns the password was not stored.
@@ -993,11 +1038,6 @@ namespace CustomWifi
             else
             {
               _lastCredentialWriteFailed = false;
-
-              // Clear pending credentials from memory
-              memset(_pendingSSID, 0, sizeof(_pendingSSID));
-              memset(_pendingPassword, 0, sizeof(_pendingPassword));
-              _hasPendingCredentials = false;
 
               // Apply without restarting. The restart existed because WiFiManager owned the
               // connect path and could not be re-driven; this loop can. Restarting mid-
@@ -1015,6 +1055,47 @@ namespace CustomWifi
               _powerResetGraceUsed = true;
 
               WiFi.disconnect(false);
+
+              // The setup page can carry a static IP alongside the credentials.
+              // Apply it now, while the STA is disconnected and before the first
+              // association attempt, so that attempt already uses the address.
+              if (hasPendingNetworkConfig)
+              {
+                if (setConfiguration(pendingNetworkConfig))
+                {
+                  // The setup AP can be on the same subnet the user just chose. lwIP routes
+                  // an overlap to the most recently added netif, so take the AP down before
+                  // the static address exists on the STA. The lifecycle re-raises it on the
+                  // next pass, now avoiding the saved static subnet (and Ethernet); if no
+                  // safe subnet exists it stays down rather than blackholing the LAN.
+                  WifiProvisioning::Subnet staticSubnet;
+                  if (pendingNetworkConfig.useStaticIp &&
+                      _configuredSubnet(pendingNetworkConfig.ip, pendingNetworkConfig.subnet, staticSubnet) &&
+                      WifiProvisioning::shouldMoveApForStatic(_apAddressHostOrder, _apCidr,
+                                                              staticSubnet.address, staticSubnet.cidr))
+                  {
+                    LOG_WARNING("Setup static IP %s/%u overlaps the SoftAP - moving the AP",
+                                pendingNetworkConfig.ip, staticSubnet.cidr);
+                    _tearDownAp();
+                  }
+
+                  // A user-saved config is the escape hatch: give it a fresh set of
+                  // boot attempts, exactly like the Configuration page's save path.
+                  _setStaticBootFails(0);
+                  // This path does not reboot, so reset the per-boot health state too:
+                  // a previously healthy static IP must not disarm DHCP auto-recovery
+                  // for the new address.
+                  _staticBackstopCleared = false;
+                  _staticRecoveryResolved = false;
+                  _staticInternetFailStreak = 0;
+                  _applyNetworkConfiguration();
+                }
+                else
+                {
+                  LOG_ERROR("Failed to apply the setup static IP - connecting with the previous network configuration");
+                }
+              }
+
               _startStaAttempt();
             }
           }
@@ -1214,7 +1295,8 @@ namespace CustomWifi
     }
   }
 
-  bool setCredentials(const char* ssid, const char* password)
+  bool setCredentials(const char* ssid, const char* password,
+                      const WifiConfiguration *networkConfig)
   {
     // Validate inputs
     if (!ssid || !isStringLengthValid(ssid, 1, WIFI_SSID_BUFFER_SIZE - 1))
@@ -1240,6 +1322,12 @@ namespace CustomWifi
       LOG_WARNING("Empty password provided for SSID: %s (open network)", ssid);
     }
 
+    if (networkConfig != nullptr && !_validateConfiguration(*networkConfig))
+    {
+      LOG_ERROR("Invalid static IP configuration supplied with credentials");
+      return false;
+    }
+
     // Check if WiFi task is running
     if (_wifiTaskHandle == NULL)
     {
@@ -1247,16 +1335,37 @@ namespace CustomWifi
       return false;
     }
 
+    if (!createMutexIfNeeded(&_pendingCredentialsMutex))
+    {
+      LOG_ERROR("Cannot set credentials - pending queue mutex unavailable");
+      return false;
+    }
+    if (!acquireMutex(&_pendingCredentialsMutex))
+    {
+      LOG_ERROR("Cannot set credentials - pending queue is busy");
+      return false;
+    }
+    if (_hasPendingCredentials)
+    {
+      releaseMutex(&_pendingCredentialsMutex);
+      LOG_WARNING("A WiFi credential submission is already queued");
+      return false;
+    }
+
     LOG_INFO("Queueing new WiFi credentials for SSID: %s", ssid);
-    
+
     // Store credentials for WiFi task to process
     snprintf(_pendingSSID, sizeof(_pendingSSID), "%s", ssid);
     snprintf(_pendingPassword, sizeof(_pendingPassword), "%s", password);
     _hasPendingCredentials = true;
-    
+
+    _hasPendingNetworkConfig = networkConfig != nullptr;
+    if (_hasPendingNetworkConfig) _pendingNetworkConfig = *networkConfig;
+    releaseMutex(&_pendingCredentialsMutex);
+
     // Notify WiFi task to process new credentials
     xTaskNotify(_wifiTaskHandle, WIFI_EVENT_NEW_CREDENTIALS, eSetBits);
-    
+
     // Return immediately - actual connection happens asynchronously in WiFi task
     // This prevents blocking the web server and avoids conflicts with event handlers
     return true;

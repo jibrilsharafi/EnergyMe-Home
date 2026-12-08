@@ -234,7 +234,13 @@ namespace CustomWifi
     void sendOpenSourceTelemetry();
 
     void resetWifi();
-    bool setCredentials(const char* ssid, const char* password); // Set new WiFi credentials and trigger reconnection
+
+    // Set new WiFi credentials and trigger reconnection. When `networkConfig` is
+    // supplied (the setup page's advanced static-IP block), it is saved and applied
+    // only after the credential write succeeds, so the first association attempt
+    // already uses it. Null leaves the stored network configuration untouched.
+    bool setCredentials(const char* ssid, const char* password,
+                        const WifiConfiguration *networkConfig = nullptr);
 
     // Network configuration management - direct struct operations
     bool getConfiguration(WifiConfiguration &config);
