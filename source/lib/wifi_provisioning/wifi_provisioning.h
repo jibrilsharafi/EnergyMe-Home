@@ -241,4 +241,34 @@ uint32_t netmaskFromCidr(uint8_t cidr);
 // client always has an address the SoftAP leased, inside its subnet. apAddress 0 = no AP.
 bool isApPeer(uint32_t localAddress, uint32_t remoteAddress, uint32_t apAddress, uint8_t apCidr);
 
+// Static IPv4 fields accepted by the WiFi setup page. The setup page sends them only
+// when the advanced section is open; `enabled` is that choice. Kept as plain data so
+// the setup-specific defaults and safety policy can be host-tested. Address validation
+// stays in the network-configuration module, which applies the same rules as the
+// Configuration page.
+struct StaticIpSetup {
+    bool enabled;
+    char ip[16];
+    char gateway[16];
+    char subnet[16];
+    char dns1[16];
+    char dns2[16];
+    bool fallbackToDhcp;
+};
+
+// Defaults to DHCP with the setup page's subnet. The advanced section is collapsed
+// unless the installer opens it, so nothing is sent and the stored config is untouched.
+void initStaticIpSetup(StaticIpSetup &setup);
+
+// Applies the setup-page defaults and safety policy before the configuration module
+// validates it: subnet 255.255.255.0 when blank, DNS1 = gateway when blank, and
+// fallbackToDhcp always true so a typo can never strand the device.
+void normalizeStaticIpSetup(StaticIpSetup &setup);
+
+// True when a live SoftAP would overlap a newly configured static network. The
+// setup path must move or tear down the AP before applying that static address.
+// apAddress 0 means no AP is up.
+bool shouldMoveApForStatic(uint32_t apAddress, uint8_t apCidr,
+                           uint32_t staticAddress, uint8_t staticCidr);
+
 }  // namespace WifiProvisioning
