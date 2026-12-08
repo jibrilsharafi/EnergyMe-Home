@@ -2567,7 +2567,97 @@ namespace CustomServer
 
                 LOG_INFO("Received request to set WiFi credentials for SSID: %s", ssid);
 
-                if (CustomWifi::setCredentials(ssid, password)) _sendSuccessResponse(request, "WiFi credentials saved. Connecting to the new network without restarting - poll /api/v1/network/wifi/status for the result.");
+                // Optional static-IP block from the setup page. The advanced section
+                // is collapsed by default, so a missing or false `useStaticIp` leaves
+                // the stored network configuration untouched.
+                JsonVariant useStaticIpValue = doc["useStaticIp"];
+                if (!useStaticIpValue.isNull() && !useStaticIpValue.is<bool>())
+                {
+                    _sendErrorResponse(request, HTTP_CODE_BAD_REQUEST, "Invalid 'useStaticIp' field");
+                    return;
+                }
+                const bool useStaticIp = useStaticIpValue.is<bool>() && useStaticIpValue.as<bool>();
+                WifiConfiguration networkConfig;
+                if (useStaticIp)
+                {
+                    WifiProvisioning::StaticIpSetup staticSetup;
+                    WifiProvisioning::initStaticIpSetup(staticSetup);
+                    staticSetup.enabled = true;
+
+                    struct StaticIpField {
+                        const char *name;
+                        char *destination;
+                        size_t destinationSize;
+                        bool required;
+                    };
+                    const StaticIpField fields[] = {
+                        {"ip", staticSetup.ip, sizeof(staticSetup.ip), true},
+                        {"gateway", staticSetup.gateway, sizeof(staticSetup.gateway), true},
+                        {"subnet", staticSetup.subnet, sizeof(staticSetup.subnet), false},
+                        {"dns1", staticSetup.dns1, sizeof(staticSetup.dns1), false},
+                        {"dns2", staticSetup.dns2, sizeof(staticSetup.dns2), false},
+                    };
+
+                    // Validate types and lengths before copying: a 16-byte destination
+                    // would otherwise silently truncate an overlong value into a valid
+                    // address. Missing optional fields keep the setup defaults.
+                    for (const StaticIpField &field : fields)
+                    {
+                        JsonVariant value = doc[field.name];
+                        if (value.isNull())
+                        {
+                            if (field.required)
+                            {
+                                LOG_WARNING("Missing static IP field: %s", field.name);
+                                _sendErrorResponse(request, HTTP_CODE_BAD_REQUEST, "Invalid static IP configuration");
+                                return;
+                            }
+                            continue;
+                        }
+                        if (!value.is<const char*>())
+                        {
+                            LOG_WARNING("Static IP field is not a string: %s", field.name);
+                            _sendErrorResponse(request, HTTP_CODE_BAD_REQUEST, "Invalid static IP configuration");
+                            return;
+                        }
+
+                        const char *text = value.as<const char*>();
+                        JsonString jsonText = value.as<JsonString>();
+                        // The JsonString length is authoritative: `strlen` would stop at an
+                        // embedded NUL and could turn a malformed value into a valid address.
+                        if (jsonText.size() >= field.destinationSize ||
+                            jsonText.size() != strlen(text) ||
+                            (field.required && text[0] == '\0'))
+                        {
+                            LOG_WARNING("Invalid static IP field length: %s", field.name);
+                            _sendErrorResponse(request, HTTP_CODE_BAD_REQUEST, "Invalid static IP configuration");
+                            return;
+                        }
+                        snprintf(field.destination, field.destinationSize, "%s", text);
+                    }
+
+                    WifiProvisioning::normalizeStaticIpSetup(staticSetup);
+
+                    // Reuse the Configuration page's JSON validation rather than a
+                    // second copy of its rules. Full mode: every field is supplied here.
+                    JsonDocument networkDoc(&allocator);
+                    networkDoc["useStaticIp"] = true;
+                    networkDoc["ip"] = staticSetup.ip;
+                    networkDoc["gateway"] = staticSetup.gateway;
+                    networkDoc["subnet"] = staticSetup.subnet;
+                    networkDoc["dns1"] = staticSetup.dns1;
+                    networkDoc["dns2"] = staticSetup.dns2;
+                    networkDoc["fallbackToDhcp"] = staticSetup.fallbackToDhcp;
+
+                    if (!CustomWifi::getConfiguration(networkConfig) ||
+                        !CustomWifi::configurationFromJson(networkDoc, networkConfig, false))
+                    {
+                        _sendErrorResponse(request, HTTP_CODE_BAD_REQUEST, "Invalid static IP configuration");
+                        return;
+                    }
+                }
+
+                if (CustomWifi::setCredentials(ssid, password, useStaticIp ? &networkConfig : nullptr)) _sendSuccessResponse(request, "WiFi credentials saved. Connecting to the new network without restarting - poll /api/v1/network/wifi/status for the result.");
                 else _sendErrorResponse(request, HTTP_CODE_INTERNAL_SERVER_ERROR, "Failed to save credentials for the specified network. Please verify them and try again.");
             };
 
