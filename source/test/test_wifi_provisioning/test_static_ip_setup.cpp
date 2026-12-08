@@ -91,6 +91,25 @@ static void test_ap_overlap_with_setup_static_network_is_detected(void) {
     TEST_ASSERT_TRUE(shouldMoveApForStatic(ap, 24u, widerLan, 16u));
 }
 
+static void test_static_addressing_must_form_a_reachable_network(void) {
+    constexpr uint32_t mask24 = 0xFFFFFF00u;
+    constexpr uint32_t host = 0xC0A80215u;     // 192.168.2.21
+    constexpr uint32_t gateway = 0xC0A80201u;  // 192.168.2.1
+
+    TEST_ASSERT_TRUE(isUsableStaticAddressing(host, gateway, mask24));
+    TEST_ASSERT_TRUE(isUsableStaticAddressing(0xAC1005F7u, 0xAC100001u, 0xFFFF0000u));  // 172.16.5.247/16 via 172.16.0.1
+    TEST_ASSERT_TRUE(isUsableStaticAddressing(0x0A000001u, 0x0A000002u, 0xFFFFFFFCu));  // /30 point-to-point
+
+    TEST_ASSERT_FALSE(isUsableStaticAddressing(host, 0x0A000001u, mask24));     // Gateway on another LAN
+    TEST_ASSERT_FALSE(isUsableStaticAddressing(host, gateway, 0xFF00FF00u));    // Non-contiguous mask
+    TEST_ASSERT_FALSE(isUsableStaticAddressing(host, gateway, 0xFFFFFFFFu));    // /32 leaves no gateway
+    TEST_ASSERT_FALSE(isUsableStaticAddressing(host, gateway, 0xFFFFFFFEu));    // /31
+    TEST_ASSERT_FALSE(isUsableStaticAddressing(gateway, gateway, mask24));      // Address is the gateway
+    TEST_ASSERT_FALSE(isUsableStaticAddressing(0xC0A80200u, gateway, mask24));  // Network address
+    TEST_ASSERT_FALSE(isUsableStaticAddressing(0xC0A802FFu, gateway, mask24));  // Broadcast address
+    TEST_ASSERT_FALSE(isUsableStaticAddressing(host, 0xC0A802FFu, mask24));     // Gateway is the broadcast
+}
+
 void runStaticIpSetupTests(void) {
     RUN_TEST(test_setup_defaults_to_dhcp_with_the_page_subnet);
     RUN_TEST(test_blank_subnet_and_dns_take_the_defaults);
@@ -98,4 +117,5 @@ void runStaticIpSetupTests(void) {
     RUN_TEST(test_setup_static_ip_always_keeps_dhcp_fallback);
     RUN_TEST(test_disabled_setup_is_left_untouched);
     RUN_TEST(test_ap_overlap_with_setup_static_network_is_detected);
+    RUN_TEST(test_static_addressing_must_form_a_reachable_network);
 }

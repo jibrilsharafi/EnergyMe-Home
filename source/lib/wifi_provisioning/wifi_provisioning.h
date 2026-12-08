@@ -271,4 +271,11 @@ void normalizeStaticIpSetup(StaticIpSetup &setup);
 bool shouldMoveApForStatic(uint32_t apAddress, uint8_t apCidr,
                            uint32_t staticAddress, uint8_t staticCidr);
 
+// Whether a static address, gateway and netmask (host order) describe a network the
+// device can actually reach: a contiguous mask between /1 and /30, the gateway inside
+// the same network, and neither address equal to each other, the network address or
+// the broadcast address. Each field can be a valid IPv4 on its own and the set still
+// be unreachable, e.g. a gateway typed from a different LAN.
+bool isUsableStaticAddressing(uint32_t address, uint32_t gateway, uint32_t netmask);
+
 }  // namespace WifiProvisioning

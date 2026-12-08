@@ -398,4 +398,17 @@ bool shouldMoveApForStatic(uint32_t apAddress, uint8_t apCidr,
     return apAddress != 0u && subnetsOverlap(apAddress, apCidr, staticAddress, staticCidr);
 }
 
+bool isUsableStaticAddressing(uint32_t address, uint32_t gateway, uint32_t netmask) {
+    const uint8_t cidr = cidrFromNetmask(netmask);
+    if (cidr == 0u || cidr > 30u) return false;  // Non-contiguous, or no room for two hosts
+
+    const uint32_t network = address & netmask;
+    const uint32_t broadcast = network | ~netmask;
+    if ((gateway & netmask) != network) return false;
+    if (address == gateway) return false;
+    if (address == network || address == broadcast) return false;
+    if (gateway == network || gateway == broadcast) return false;
+    return true;
+}
+
 }  // namespace WifiProvisioning

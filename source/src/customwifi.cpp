@@ -2455,6 +2455,15 @@ namespace CustomWifi
       if (!isValidIpv4(config.subnet, false))  { LOG_WARNING("Static IP enabled but 'subnet' is invalid"); return false; }
       if (config.dns1[0] != '\0' && !isValidIpv4(config.dns1, true)) { LOG_WARNING("Invalid 'dns1' address"); return false; }
       if (config.dns2[0] != '\0' && !isValidIpv4(config.dns2, true)) { LOG_WARNING("Invalid 'dns2' address"); return false; }
+
+      IPAddress ip, gateway, subnet;
+      if (!ip.fromString(config.ip) || !gateway.fromString(config.gateway) || !subnet.fromString(config.subnet) ||
+          !WifiProvisioning::isUsableStaticAddressing(_toHostOrder(ip), _toHostOrder(gateway), _toHostOrder(subnet)))
+      {
+        LOG_WARNING("Static IP %s, gateway %s and subnet %s do not form a reachable network",
+                    config.ip, config.gateway, config.subnet);
+        return false;
+      }
     }
 
     return true;
