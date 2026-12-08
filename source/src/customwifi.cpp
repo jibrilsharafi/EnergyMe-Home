@@ -185,6 +185,8 @@ namespace CustomWifi
   static void _resolveApPassword(char* out, size_t outSize);
   static uint32_t _toHostOrder(const IPAddress &address);
   static IPAddress _fromHostOrder(uint32_t value);
+  static bool _applyApSelectionPolicy(wifi_config_t &config);
+  static bool _ensureStoredApSelectionPolicy();
   // Telemetry state, shared by the WiFi and eth tasks (both request it) and the one-shot
   // telemetry task, guarded by _telemetryMux
   static portMUX_TYPE _telemetryMux = portMUX_INITIALIZER_UNLOCKED;
@@ -957,6 +959,7 @@ namespace CustomWifi
             wifi_config_t wifi_config = {};
             snprintf((char*)wifi_config.sta.ssid, sizeof(wifi_config.sta.ssid), "%s", _pendingSSID);
             snprintf((char*)wifi_config.sta.password, sizeof(wifi_config.sta.password), "%s", _pendingPassword);
+            _applyApSelectionPolicy(wifi_config);
 
             // Stop any association in flight FIRST. ESP-IDF rejects esp_wifi_set_config()
             // while the STA is connecting, and a device that cannot associate is retrying
@@ -1410,6 +1413,10 @@ namespace CustomWifi
     WiFi.disconnect(false); // Don't erase credentials
     delay(WIFI_FORCE_RECONNECT_DELAY);
     
+    // WiFi.reconnect() reuses the driver's stored config without rewriting it, so apply
+    // the AP selection policy first or fail closed rather than using first-match semantics.
+    if (!_ensureStoredApSelectionPolicy()) return;
+
     // Trigger reconnection
     WiFi.reconnect();
     
@@ -1499,6 +1506,62 @@ namespace CustomWifi
     snprintf(out, outSize, "%s", (const char*)conf.sta.ssid);
   }
 
+  // ESP-IDF defaults to WIFI_FAST_SCAN, which stops at the first AP matching the
+  // SSID. In mesh/repeater networks that can be a much weaker AP than another one
+  // broadcasting the same SSID. Scan every channel and sort matching APs by RSSI.
+  //
+  // Returns true when the configuration changed.
+  static bool _applyApSelectionPolicy(wifi_config_t &config)
+  {
+    bool changed = config.sta.scan_method != WIFI_ALL_CHANNEL_SCAN ||
+                   config.sta.sort_method != WIFI_CONNECT_AP_BY_SIGNAL;
+    config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    config.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+
+    // RSSI sorting must not turn a stronger legacy AP into a security downgrade.
+    // Raise a weak floor to WPA2 (WPA3 and transition modes remain eligible), but
+    // never lower an existing stricter floor. Open networks need an open floor
+    // instead, otherwise credentials left by a previous protected SSID block them.
+    wifi_auth_mode_t requiredAuth = config.sta.password[0] == '\0'
+                                        ? WIFI_AUTH_OPEN
+                                        : WIFI_AUTH_WPA2_PSK;
+    if (requiredAuth == WIFI_AUTH_OPEN) {
+      if (config.sta.threshold.authmode != WIFI_AUTH_OPEN) {
+        config.sta.threshold.authmode = WIFI_AUTH_OPEN;
+        changed = true;
+      }
+    } else if (config.sta.threshold.authmode < requiredAuth) {
+      config.sta.threshold.authmode = requiredAuth;
+      changed = true;
+    }
+    return changed;
+  }
+
+  // Migrate the driver's stored STA configuration before using it. The stored-credentials
+  // connect path writes that configuration back unchanged, so Arduino's scan/sort setters
+  // cannot affect it. Returns false when the policy could not be read or applied, allowing
+  // the caller to retry instead of silently associating with first-match semantics.
+  static bool _ensureStoredApSelectionPolicy()
+  {
+    wifi_config_t config = {};
+    esp_err_t err = esp_wifi_get_config(WIFI_IF_STA, &config);
+    if (err != ESP_OK) {
+      LOG_WARNING("Could not read WiFi config for AP selection policy: %s", esp_err_to_name(err));
+      return false;
+    }
+
+    // Avoid an NVS write on every retry once the stored configuration is correct.
+    if (!_applyApSelectionPolicy(config)) return true;
+
+    err = esp_wifi_set_config(WIFI_IF_STA, &config);
+    if (err != ESP_OK) {
+      LOG_WARNING("Could not apply WiFi AP selection policy: %s", esp_err_to_name(err));
+      return false;
+    }
+    LOG_INFO("WiFi AP selection: all-channel scan, strongest signal first");
+    return true;
+  }
+
   // Starts one non-blocking association attempt from the stored credentials. Replaces
   // WiFiManager::autoConnect(), which blocked the task for the whole attempt and, on
   // failure, restarted the device instead of letting it fall back to provisioning.
@@ -1535,7 +1598,8 @@ namespace CustomWifi
       vTaskDelay(pdMS_TO_TICKS(WIFI_STA_DISCONNECT_SETTLE_POLL_MS));
       settledMs += WIFI_STA_DISCONNECT_SETTLE_POLL_MS;
     }
-    bool started = WiFi.STA.begin(true); // Connects from the credentials the driver has stored
+    bool apSelectionReady = _ensureStoredApSelectionPolicy();
+    bool started = apSelectionReady && WiFi.STA.begin(true); // Connects from the credentials the driver has stored
 
     // The extended timeout is a one-shot for the first attempt after a power cut, to let
     // a router that lost power at the same time finish booting. esp_reset_reason() is
