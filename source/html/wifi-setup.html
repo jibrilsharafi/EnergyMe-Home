@@ -55,6 +55,8 @@
 
         .muted { color: #808080; font-size: .85rem; }
         .row-gap { margin-bottom: .85rem; }
+        details summary { cursor: pointer; }
+        .static-fields { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
         .spinner { display: inline-block; width: .8rem; height: .8rem; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .7s linear infinite; vertical-align: -1px; }
         @keyframes spin { to { transform: rotate(360deg); } }
 
@@ -125,6 +127,31 @@
                 <input class="form-input" style="width:100%;" type="password" id="password" name="password" maxlength="63"
                     placeholder="Leave empty for an open network">
             </div>
+            <details id="static-advanced" class="row-gap">
+                <summary>Advanced: static IP</summary>
+                <div class="static-fields">
+                    <div>
+                        <label class="form-label" for="static-ip">IP address</label>
+                        <input class="form-input" style="width:100%;" type="text" id="static-ip" name="static-ip"
+                            inputmode="decimal" maxlength="15" placeholder="192.168.1.50">
+                    </div>
+                    <div>
+                        <label class="form-label" for="static-subnet">Subnet mask</label>
+                        <input class="form-input" style="width:100%;" type="text" id="static-subnet" name="static-subnet"
+                            inputmode="decimal" maxlength="15" value="255.255.255.0">
+                    </div>
+                    <div>
+                        <label class="form-label" for="static-gateway">Gateway</label>
+                        <input class="form-input" style="width:100%;" type="text" id="static-gateway" name="static-gateway"
+                            inputmode="decimal" maxlength="15" placeholder="192.168.1.1">
+                    </div>
+                    <div>
+                        <label class="form-label" for="static-dns">DNS (optional)</label>
+                        <input class="form-input" style="width:100%;" type="text" id="static-dns" name="static-dns"
+                            inputmode="decimal" maxlength="15" placeholder="192.168.1.1">
+                    </div>
+                </div>
+            </details>
             <div class="stack">
                 <button id="submit" class="buttonForm" type="submit">Connect</button>
                 <button id="back-2" class="buttonForm" type="button">Back</button>
@@ -192,6 +219,11 @@
             var listEl = document.getElementById('networks');
             var ssidEl = document.getElementById('ssid');
             var passwordEl = document.getElementById('password');
+            var staticAdvancedEl = document.getElementById('static-advanced');
+            var staticIpEl = document.getElementById('static-ip');
+            var staticSubnetEl = document.getElementById('static-subnet');
+            var staticGatewayEl = document.getElementById('static-gateway');
+            var staticDnsEl = document.getElementById('static-dns');
             var submitEl = document.getElementById('submit');
             var rescanEl = document.getElementById('rescan');
             var formEl = document.getElementById('credentials-form');
@@ -508,6 +540,22 @@
                     return;
                 }
 
+                var useStaticIp = staticAdvancedEl.open;
+                var payload = { ssid: ssid, password: passwordEl.value, useStaticIp: useStaticIp };
+                if (useStaticIp) {
+                    var ip = staticIpEl.value.trim();
+                    var subnet = staticSubnetEl.value.trim();
+                    var gateway = staticGatewayEl.value.trim();
+                    if (!ip || !subnet || !gateway) {
+                        setStatus('Enter IP address, subnet mask and gateway for the static IP.', 'error');
+                        return;
+                    }
+                    payload.ip = ip;
+                    payload.subnet = subnet;
+                    payload.gateway = gateway;
+                    payload.dns1 = staticDnsEl.value.trim();
+                }
+
                 submitEl.disabled = true;
                 submitEl.innerHTML = '<span class="spinner"></span> Sending';
                 if (scanPoll) { clearInterval(scanPoll); scanPoll = null; }
@@ -515,20 +563,26 @@
                 fetch('/api/v1/network/wifi/credentials', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ ssid: ssid, password: passwordEl.value })
+                    body: JSON.stringify(payload)
                 })
                     .then(function (response) {
-                        if (!response.ok) throw new Error('rejected');
+                        if (!response.ok) {
+                            return response.json().catch(function () { return null; })
+                                .then(function (body) {
+                                    throw new Error((body && body.error) || 'The meter rejected those settings.');
+                                });
+                        }
                         document.getElementById('work-ssid').textContent = ssid;
                         show('working');
                         var startedAt = Date.now();
                         if (connectPoll) clearInterval(connectPoll);
                         connectPoll = setInterval(function () { pollOutcome(startedAt); }, 2000);
                     })
-                    .catch(function () {
+                    .catch(function (error) {
                         submitEl.disabled = false;
                         submitEl.textContent = 'Connect';
-                        setStatus('The meter rejected those credentials. Check the network name and try again.', 'error');
+                        setStatus(error && error.message ? error.message
+                            : 'The meter rejected those credentials. Check the network name and try again.', 'error');
                     });
             });
 
