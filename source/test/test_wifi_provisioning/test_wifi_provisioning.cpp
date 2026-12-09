@@ -1037,6 +1037,9 @@ void test_out_of_range_state_falls_back_to_unprovisioned(void) {
     TEST_ASSERT_EQUAL_STRING(stateName(State::UNPROVISIONED), stateName((State)STATE_COUNT));
 }
 
+// Defined in test_static_ip_setup.cpp, which PlatformIO compiles into this suite.
+void runStaticIpSetupTests();
+
 int main(int, char **) {
     UNITY_BEGIN();
 
@@ -1143,6 +1146,8 @@ int main(int, char **) {
 
     RUN_TEST(test_every_state_has_a_distinct_wire_name);
     RUN_TEST(test_out_of_range_state_falls_back_to_unprovisioned);
+
+    runStaticIpSetupTests();
 
     return UNITY_END();
 }

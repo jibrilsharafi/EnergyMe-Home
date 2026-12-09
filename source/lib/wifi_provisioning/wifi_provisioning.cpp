@@ -3,6 +3,8 @@
 
 #include "wifi_provisioning.h"
 
+#include <cstdio>
+
 namespace WifiProvisioning {
 
 namespace {
@@ -44,6 +46,8 @@ uint64_t elapsedSince(uint64_t startMs, uint64_t nowMs) {
     if (nowMs <= startMs) return 0;
     return nowMs - startMs;
 }
+
+constexpr char kDefaultSetupSubnet[] = "255.255.255.0";
 
 }  // namespace
 
@@ -366,6 +370,45 @@ bool isApPeer(uint32_t localAddress, uint32_t remoteAddress, uint32_t apAddress,
     if (apAddress == 0u || localAddress != apAddress) return false;
     uint32_t mask = netmaskFromCidr(apCidr);
     return mask != 0u && remoteAddress != apAddress && (remoteAddress & mask) == (apAddress & mask);
+}
+
+void initStaticIpSetup(StaticIpSetup &setup) {
+    setup = {};
+    snprintf(setup.subnet, sizeof(setup.subnet), "%s", kDefaultSetupSubnet);
+    setup.fallbackToDhcp = true;
+}
+
+void normalizeStaticIpSetup(StaticIpSetup &setup) {
+    if (!setup.enabled) return;
+
+    if (setup.subnet[0] == '\0') {
+        snprintf(setup.subnet, sizeof(setup.subnet), "%s", kDefaultSetupSubnet);
+    }
+    if (setup.dns1[0] == '\0' && setup.gateway[0] != '\0') {
+        snprintf(setup.dns1, sizeof(setup.dns1), "%s", setup.gateway);
+    }
+
+    // The setup page has no way to opt out: it is the one path where the user cannot
+    // come back to the Configuration page to fix a mistake.
+    setup.fallbackToDhcp = true;
+}
+
+bool shouldMoveApForStatic(uint32_t apAddress, uint8_t apCidr,
+                           uint32_t staticAddress, uint8_t staticCidr) {
+    return apAddress != 0u && subnetsOverlap(apAddress, apCidr, staticAddress, staticCidr);
+}
+
+bool isUsableStaticAddressing(uint32_t address, uint32_t gateway, uint32_t netmask) {
+    const uint8_t cidr = cidrFromNetmask(netmask);
+    if (cidr == 0u || cidr > 30u) return false;  // Non-contiguous, or no room for two hosts
+
+    const uint32_t network = address & netmask;
+    const uint32_t broadcast = network | ~netmask;
+    if ((gateway & netmask) != network) return false;
+    if (address == gateway) return false;
+    if (address == network || address == broadcast) return false;
+    if (gateway == network || gateway == broadcast) return false;
+    return true;
 }
 
 }  // namespace WifiProvisioning
