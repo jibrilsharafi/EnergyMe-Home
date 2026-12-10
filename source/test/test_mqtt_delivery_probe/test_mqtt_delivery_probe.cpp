@@ -142,7 +142,7 @@ void test_reconnect_loses_outstanding_ticket(void) {
     TEST_ASSERT_FALSE(probe.isConfirmed(ticket));
 }
 
-void test_short_write_breaking_the_stream_loses_ticket(void) {
+void test_unframeable_inbound_stream_loses_ticket(void) {
     Probe probe;
     probe.onConnectionReset();
     probe.onOutbound(PINGREQ, sizeof(PINGREQ));
@@ -172,7 +172,7 @@ int main(int, char**) {
     RUN_TEST(test_inbound_publish_does_not_confirm);
     RUN_TEST(test_byte_by_byte_inbound_confirms);
     RUN_TEST(test_reconnect_loses_outstanding_ticket);
-    RUN_TEST(test_short_write_breaking_the_stream_loses_ticket);
+    RUN_TEST(test_unframeable_inbound_stream_loses_ticket);
     RUN_TEST(test_ticket_without_any_ping_never_confirms);
     return UNITY_END();
 }

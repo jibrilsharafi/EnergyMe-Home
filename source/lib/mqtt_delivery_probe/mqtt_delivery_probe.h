@@ -15,7 +15,7 @@
 //
 // The probe watches both directions of the MQTT byte stream (it sees the
 // client's own keep-alive pings too) and counts pings and their responses per
-// connection. Host-testable; see test/test_mqtt_delivery_probe.
+// connection.
 
 namespace MqttDeliveryProbe {
 

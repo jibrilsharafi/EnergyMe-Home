@@ -66,9 +66,10 @@ public:
     // Writes a PINGREQ; `ticket` is confirmed once the broker has read every byte sent before it
     bool sendProbe(MqttDeliveryProbe::Ticket& ticket) {
         static const uint8_t PINGREQ[] = {MqttDeliveryProbe::PACKET_PINGREQ << 4, 0x00};
+        uint32_t pingsBefore = _probe.ticketForLastPing().ping;
         if (write(PINGREQ, sizeof(PINGREQ)) != sizeof(PINGREQ)) return false;
         ticket = _probe.ticketForLastPing();
-        return true;
+        return ticket.ping != pingsBefore; // Unchanged: the bytes landed inside a partly written packet
     }
 
     bool isConfirmed(const MqttDeliveryProbe::Ticket& ticket) const { return _probe.isConfirmed(ticket); }
