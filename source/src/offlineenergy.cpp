@@ -306,7 +306,8 @@ namespace OfflineEnergy
     void commitReplayChunk() {
         if (!acquireMutex(&_mutex, OFFLINE_ENERGY_MUTEX_TIMEOUT_MS)) return;
         if (_pendingValid && _segmentCount > 0 && _segments[0].hourUnixSeconds == _replayHour) {
-            if (_pendingSegmentDone) {
+            // A minute appended to this segment after the chunk was read is still unsent
+            if (_pendingSegmentDone && _segments[0].bytes <= _pendingOffset) {
                 _dropFront(1);
             } else {
                 _replayOffset = _pendingOffset;

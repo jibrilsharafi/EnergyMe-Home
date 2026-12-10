@@ -41,7 +41,8 @@ namespace Mqtt
     
     // MQTT client objects
     static WiFiClientSecure _net;
-    static PubSubClient _clientMqtt(_net);
+    static ProbedClient _probedNet(_net);
+    static PubSubClient _clientMqtt(_probedNet);
     static PublishMqtt _publishMqtt;
 
     // FreeRTOS queues
@@ -117,6 +118,15 @@ namespace Mqtt
     static uint32_t _heldCaptureBoundary = 0;
     static uint32_t _heldCaptureGeneration = 0; // Buffer generation at snapshot: a clear in between discards it
     static uint64_t _lastOfflineReplayMillis = 0;
+
+    // QoS 0 energy publishes awaiting the PINGRESP that proves the broker read them
+    struct PendingDelivery {
+        bool active = false;
+        MqttDeliveryProbe::Ticket ticket;
+        uint64_t sentMillis = 0;
+    };
+    static PendingDelivery _replayDelivery;
+    static PendingDelivery _heldCaptureDelivery; // The held minute went out live: kept until confirmed
 
     // Configuration
     static bool _cloudServicesEnabled = DEFAULT_CLOUD_SERVICES_ENABLED;
@@ -313,6 +323,9 @@ namespace Mqtt
     static void _checkIfPublishEnergyNeeded();
     static void _checkOfflineEnergyCapture(bool connected);
     static void _checkOfflineEnergyReplay();
+    static void _awaitDelivery(PendingDelivery& delivery);
+    static void _flushHeldCapture();
+    static void _checkHeldCaptureDelivery();
     static void _checkCloudOutageRestart(bool linkUp, bool connected);
     static void _checkIfPublishSystemDynamicNeeded();
     static void _checkIfPublishStatisticsNeeded();
@@ -1074,6 +1087,8 @@ namespace Mqtt
         // A minute held from before a stop (cloud disabled, buffer cleared) must not be written back
         _nextOfflineCaptureUnixSecond = 0;
         _heldCaptureCount = 0;
+        _heldCaptureDelivery.active = false;
+        _replayDelivery.active = false;
 
         LOG_DEBUG("Starting MQTT task with %d bytes stack", MQTT_TASK_STACK_SIZE);
 
@@ -1145,6 +1160,7 @@ namespace Mqtt
             }
         }
 
+        _flushHeldCapture(); // An unconfirmed live minute must survive the restart
         _clientMqtt.disconnect();
         _lastConnectedState = false;
         Tunnel::setCloudConnected(false); // cloud services off: the tunnel's reconnect grace starts now
@@ -2773,6 +2789,18 @@ namespace Mqtt
             voltageObj["voltage"] = Ade7953::getV1Voltage();
         }
 
+        // Hold the exact readings sent until the broker confirms them, so a buffered copy carries
+        // the same timestamps and dedups in the cloud. A minute still held from an earlier boundary
+        // was never confirmed: buffer it before the hold is replaced.
+        if (_heldCaptureBoundary != _nextEnergyPublishUnixSecond) {
+            _checkHeldCaptureDelivery();
+            _flushHeldCapture();
+        }
+        _heldCaptureDelivery.active = false;
+        _heldCaptureBoundary = (uint32_t)_nextEnergyPublishUnixSecond;
+        _heldCaptureGeneration = OfflineEnergy::getGeneration();
+        _heldCaptureCount = 0;
+
         for (uint8_t i = 0; i < globalHwProfile->totalChannelCount; i++) {
             if (Ade7953::isChannelActive(i) && Ade7953::hasChannelValidMeasurements(i)) {
                 MeterValues meterValues;
@@ -2780,6 +2808,15 @@ namespace Mqtt
                 if (!Ade7953::getMeterValues(meterValues, i)) {
                     LOG_DEBUG("Failed to get meter values for channel %d. Skipping for energy publishing", i);
                     continue;
+                }
+
+                if (_heldCaptureCount < MAX_CHANNEL_COUNT) {
+                    _heldCapture[_heldCaptureCount++] = {
+                        i,
+                        meterValues.lastUnixTimeMilliseconds,
+                        meterValues.activeEnergyImported,
+                        meterValues.activeEnergyExported
+                    };
                 }
 
                 JsonObject channelObj = doc.add<JsonObject>();
@@ -2807,9 +2844,15 @@ namespace Mqtt
 
         if (_publishJsonStreaming(doc, _mqttTopicEnergy)) {
             _lastLiveEnergyBoundaryUnixSecond = _nextEnergyPublishUnixSecond;
-            if (_heldCaptureBoundary == _nextEnergyPublishUnixSecond) _heldCaptureCount = 0;
+            if (_heldCaptureCount > 0) {
+                _awaitDelivery(_heldCaptureDelivery);
+                if (!_heldCaptureDelivery.active) _flushHeldCapture();
+            }
             _publishMqtt.energy = false;
-            _nextEnergyPublishUnixSecond = MqttGridSchedule::nextAlignedBoundarySeconds(CustomTime::getUnixTime(), MQTT_ENERGY_PUBLISH_ALIGN_SECONDS);
+            // Past the boundary just sent even if the clock stepped back a little, so it is not sent twice
+            uint64_t nextBoundary = MqttGridSchedule::nextAlignedBoundarySeconds(CustomTime::getUnixTime(), MQTT_ENERGY_PUBLISH_ALIGN_SECONDS);
+            if (nextBoundary <= _lastLiveEnergyBoundaryUnixSecond) nextBoundary = _lastLiveEnergyBoundaryUnixSecond + MQTT_ENERGY_PUBLISH_ALIGN_SECONDS;
+            _nextEnergyPublishUnixSecond = nextBoundary;
         }
     }
 
@@ -3071,6 +3114,7 @@ namespace Mqtt
     }
 
     static void _snapshotActiveEnergy(uint32_t boundaryUnixSecond) {
+        _heldCaptureDelivery.active = false;
         _heldCaptureBoundary = boundaryUnixSecond;
         _heldCaptureGeneration = OfflineEnergy::getGeneration();
         _heldCaptureCount = 0;
@@ -3088,9 +3132,38 @@ namespace Mqtt
     }
 
     static void _flushHeldCapture() {
+        _heldCaptureDelivery.active = false;
         if (_heldCaptureCount == 0) return;
         OfflineEnergy::append(_heldCapture, _heldCaptureCount, _heldCaptureGeneration);
         _heldCaptureCount = 0;
+    }
+
+    static void _awaitDelivery(PendingDelivery& delivery) {
+        delivery.active = _probedNet.sendProbe(delivery.ticket);
+        delivery.sentMillis = millis64();
+    }
+
+    enum class DeliveryState : uint8_t { Pending, Confirmed, Failed };
+
+    static DeliveryState _deliveryState(const PendingDelivery& delivery) {
+        if (_probedNet.isConfirmed(delivery.ticket)) return DeliveryState::Confirmed;
+        if (_probedNet.isLost(delivery.ticket)) return DeliveryState::Failed;
+        if (millis64() - delivery.sentMillis > MQTT_DELIVERY_CONFIRM_TIMEOUT_MS) return DeliveryState::Failed;
+        return DeliveryState::Pending;
+    }
+
+    // The live minute is only done once confirmed; otherwise it goes to the offline buffer
+    static void _checkHeldCaptureDelivery() {
+        if (!_heldCaptureDelivery.active) return;
+        DeliveryState state = _deliveryState(_heldCaptureDelivery);
+        if (state == DeliveryState::Pending) return;
+        if (state == DeliveryState::Confirmed) {
+            _heldCaptureDelivery.active = false;
+            _heldCaptureCount = 0;
+            return;
+        }
+        LOG_DEBUG("Live energy minute %lu unconfirmed, buffering it for replay", (unsigned long)_heldCaptureBoundary);
+        _flushHeldCapture();
     }
 
     static void _checkCloudOutageRestart(bool linkUp, bool connected) {
@@ -3113,6 +3186,8 @@ namespace Mqtt
     }
 
     static void _checkOfflineEnergyCapture(bool connected) {
+        _checkHeldCaptureDelivery();
+
         // Without a synced clock a record would carry a wrong absolute time; nothing is captured
         if (!CustomTime::isTimeSynched()) return;
 
@@ -3149,10 +3224,12 @@ namespace Mqtt
             return;
         }
 
-        // The minute held one boundary ago never made it out live (a live success clears it in _publishEnergy)
-        _flushHeldCapture();
-
         uint64_t boundary = _nextOfflineCaptureUnixSecond;
+
+        // A minute held from an earlier boundary was never confirmed live (_checkHeldCaptureDelivery
+        // clears it on confirmation). One held for this boundary is the live copy awaiting its PINGRESP.
+        if (_heldCaptureBoundary != boundary) _flushHeldCapture();
+
         _nextOfflineCaptureUnixSecond = MqttGridSchedule::nextAlignedBoundarySeconds(nowUnixSecond, MQTT_ENERGY_PUBLISH_ALIGN_SECONDS);
 
         // The live snapshot runs earlier in the same loop pass and may already have sent this boundary
@@ -3165,6 +3242,18 @@ namespace Mqtt
     }
 
     static void _checkOfflineEnergyReplay() {
+        if (_replayDelivery.active) {
+            DeliveryState state = _deliveryState(_replayDelivery);
+            if (state == DeliveryState::Pending) return;
+            _replayDelivery.active = false;
+            if (state == DeliveryState::Confirmed) {
+                OfflineEnergy::commitReplayChunk();
+                LOG_DEBUG("Offline energy replay chunk confirmed (%lu segments left)", (unsigned long)OfflineEnergy::getSegmentCount());
+            } else {
+                LOG_DEBUG("Offline energy replay chunk unconfirmed, sending it again");
+            }
+        }
+
         if (!OfflineEnergy::hasBacklog()) return;
         if (millis64() - _lastOfflineReplayMillis < MQTT_OFFLINE_ENERGY_REPLAY_INTERVAL_MS) return;
         _lastOfflineReplayMillis = millis64();
@@ -3177,11 +3266,8 @@ namespace Mqtt
             return;
         }
 
-        if (_publishJsonStreaming(doc, _mqttTopicEnergy)) {
-            OfflineEnergy::commitReplayChunk();
-            LOG_DEBUG("Replayed %u offline energy readings (%lu segments left)",
-                      (unsigned)doc.size(), (unsigned long)OfflineEnergy::getSegmentCount());
-        }
+        // Committed only once confirmed: a chunk lost with a dropping link is offered again
+        if (_publishJsonStreaming(doc, _mqttTopicEnergy)) _awaitDelivery(_replayDelivery);
     }
 
     static void _checkIfPublishSystemDynamicNeeded() {
@@ -3362,14 +3448,19 @@ namespace Mqtt
             return false;
         }
 
+        uint64_t sentBefore = _probedNet.bytesWritten();
         BufferingPrint bufferedMqttClient(_clientMqtt, STREAM_UTILS_MQTT_PACKET_SIZE);
         size_t bytesWritten = serializeJson(jsonDocument, bufferedMqttClient);
         bufferedMqttClient.flush();
         _clientMqtt.endPublish();
+        size_t bytesSent = (size_t)(_probedNet.bytesWritten() - sentBefore);
 
-        if (bytesWritten != payloadLength) {
-            LOG_WARNING("Streaming publish size mismatch on %s: expected %zu bytes, wrote %zu bytes", topic, payloadLength, bytesWritten);
+        if (bytesWritten != payloadLength || bytesSent != payloadLength) {
+            LOG_WARNING("Streaming publish size mismatch on %s: expected %zu bytes, serialized %zu, sent %zu",
+                        topic, payloadLength, bytesWritten, bytesSent);
             statistics.mqttMessagesPublishedError++;
+            // The broker is now mid-packet: anything sent next would be read as this payload
+            if (bytesSent != payloadLength) _probedNet.stop();
             return false;
         }
 

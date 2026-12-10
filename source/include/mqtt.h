@@ -23,6 +23,7 @@
 #include "customlog.h"
 #include "globals.h"
 #include "offlineenergy.h"
+#include "probed_client.h"
 #include "structs.h"
 #include "utils.h"
 
@@ -104,10 +105,13 @@
 // on the longest gap between reads of any channel - rather than a separate literal, so the two never
 // drift apart: this deadline can never fire before the scheduler's own worst-case has had a chance to catch up.
 #define MQTT_ENERGY_PUBLISH_DEADLINE_SECONDS (CHANNEL_MAX_GAP_MS / 1000)
-// Offline energy replay: one chunk per pass, spaced so live publishing keeps its cadence. The
-// payload stays well under the 64 KiB PubSubClient remaining-length ceiling (see CrashArchivePolicy).
+// Offline energy replay: one chunk at a time, the next only once the broker has confirmed the last
+// (see MqttDeliveryProbe), spaced so live publishing keeps its cadence. Small chunks keep what a
+// flapping link has to resend small; well under the 64 KiB PubSubClient remaining-length ceiling.
 #define MQTT_OFFLINE_ENERGY_REPLAY_INTERVAL_MS 1000
-#define MQTT_OFFLINE_ENERGY_REPLAY_MAX_PAYLOAD_BYTES (48 * 1024)
+#define MQTT_OFFLINE_ENERGY_REPLAY_MAX_PAYLOAD_BYTES (16 * 1024)
+// Longest wait for the PINGRESP confirming an energy publish; past it the data is sent again
+#define MQTT_DELIVERY_CONFIRM_TIMEOUT_MS (MQTT_OVERRIDE_KEEPALIVE * 1000UL)
 #ifdef ENV_DEV
 // In dev: send system_dynamic and statistics every minute so post-mortem
 // telemetry has the resolution needed to investigate behavior.
