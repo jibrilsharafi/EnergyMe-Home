@@ -325,7 +325,7 @@ namespace Mqtt
     static void _checkOfflineEnergyReplay();
     static void _awaitDelivery(PendingDelivery& delivery);
     static void _flushHeldCapture();
-    static void _snapshotActiveEnergy(uint32_t boundaryUnixSecond);
+    static void _checkHeldCaptureDelivery();
     static void _checkCloudOutageRestart(bool linkUp, bool connected);
     static void _checkIfPublishSystemDynamicNeeded();
     static void _checkIfPublishStatisticsNeeded();
@@ -2789,6 +2789,18 @@ namespace Mqtt
             voltageObj["voltage"] = Ade7953::getV1Voltage();
         }
 
+        // Hold the exact readings sent until the broker confirms them, so a buffered copy carries
+        // the same timestamps and dedups in the cloud. A minute still held from an earlier boundary
+        // was never confirmed: buffer it before the hold is replaced.
+        if (_heldCaptureBoundary != _nextEnergyPublishUnixSecond) {
+            _checkHeldCaptureDelivery();
+            _flushHeldCapture();
+        }
+        _heldCaptureDelivery.active = false;
+        _heldCaptureBoundary = (uint32_t)_nextEnergyPublishUnixSecond;
+        _heldCaptureGeneration = OfflineEnergy::getGeneration();
+        _heldCaptureCount = 0;
+
         for (uint8_t i = 0; i < globalHwProfile->totalChannelCount; i++) {
             if (Ade7953::isChannelActive(i) && Ade7953::hasChannelValidMeasurements(i)) {
                 MeterValues meterValues;
@@ -2796,6 +2808,15 @@ namespace Mqtt
                 if (!Ade7953::getMeterValues(meterValues, i)) {
                     LOG_DEBUG("Failed to get meter values for channel %d. Skipping for energy publishing", i);
                     continue;
+                }
+
+                if (_heldCaptureCount < MAX_CHANNEL_COUNT) {
+                    _heldCapture[_heldCaptureCount++] = {
+                        i,
+                        meterValues.lastUnixTimeMilliseconds,
+                        meterValues.activeEnergyImported,
+                        meterValues.activeEnergyExported
+                    };
                 }
 
                 JsonObject channelObj = doc.add<JsonObject>();
@@ -2821,13 +2842,6 @@ namespace Mqtt
             return;
         }
 
-        // Keep a copy of this minute until the broker confirms it. A minute still held from an
-        // earlier boundary was never confirmed: buffer it now, before the copy is replaced.
-        if (_heldCaptureBoundary != _nextEnergyPublishUnixSecond || _heldCaptureCount == 0) {
-            _flushHeldCapture();
-            _snapshotActiveEnergy((uint32_t)_nextEnergyPublishUnixSecond);
-        }
-
         if (_publishJsonStreaming(doc, _mqttTopicEnergy)) {
             _lastLiveEnergyBoundaryUnixSecond = _nextEnergyPublishUnixSecond;
             if (_heldCaptureCount > 0) {
@@ -2835,7 +2849,10 @@ namespace Mqtt
                 if (!_heldCaptureDelivery.active) _flushHeldCapture();
             }
             _publishMqtt.energy = false;
-            _nextEnergyPublishUnixSecond = MqttGridSchedule::nextAlignedBoundarySeconds(CustomTime::getUnixTime(), MQTT_ENERGY_PUBLISH_ALIGN_SECONDS);
+            // Past the boundary just sent even if the clock stepped back a little, so it is not sent twice
+            uint64_t nextBoundary = MqttGridSchedule::nextAlignedBoundarySeconds(CustomTime::getUnixTime(), MQTT_ENERGY_PUBLISH_ALIGN_SECONDS);
+            if (nextBoundary <= _lastLiveEnergyBoundaryUnixSecond) nextBoundary = _lastLiveEnergyBoundaryUnixSecond + MQTT_ENERGY_PUBLISH_ALIGN_SECONDS;
+            _nextEnergyPublishUnixSecond = nextBoundary;
         }
     }
 
