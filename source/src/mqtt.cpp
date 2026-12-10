@@ -324,6 +324,8 @@ namespace Mqtt
     static void _checkOfflineEnergyCapture(bool connected);
     static void _checkOfflineEnergyReplay();
     static void _awaitDelivery(PendingDelivery& delivery);
+    static void _flushHeldCapture();
+    static void _snapshotActiveEnergy(uint32_t boundaryUnixSecond);
     static void _checkCloudOutageRestart(bool linkUp, bool connected);
     static void _checkIfPublishSystemDynamicNeeded();
     static void _checkIfPublishStatisticsNeeded();
@@ -1158,6 +1160,7 @@ namespace Mqtt
             }
         }
 
+        _flushHeldCapture(); // An unconfirmed live minute must survive the restart
         _clientMqtt.disconnect();
         _lastConnectedState = false;
         Tunnel::setCloudConnected(false); // cloud services off: the tunnel's reconnect grace starts now
@@ -2818,9 +2821,19 @@ namespace Mqtt
             return;
         }
 
+        // Keep a copy of this minute until the broker confirms it. A minute still held from an
+        // earlier boundary was never confirmed: buffer it now, before the copy is replaced.
+        if (_heldCaptureBoundary != _nextEnergyPublishUnixSecond || _heldCaptureCount == 0) {
+            _flushHeldCapture();
+            _snapshotActiveEnergy((uint32_t)_nextEnergyPublishUnixSecond);
+        }
+
         if (_publishJsonStreaming(doc, _mqttTopicEnergy)) {
             _lastLiveEnergyBoundaryUnixSecond = _nextEnergyPublishUnixSecond;
-            if (_heldCaptureBoundary == _nextEnergyPublishUnixSecond && _heldCaptureCount > 0) _awaitDelivery(_heldCaptureDelivery);
+            if (_heldCaptureCount > 0) {
+                _awaitDelivery(_heldCaptureDelivery);
+                if (!_heldCaptureDelivery.active) _flushHeldCapture();
+            }
             _publishMqtt.energy = false;
             _nextEnergyPublishUnixSecond = MqttGridSchedule::nextAlignedBoundarySeconds(CustomTime::getUnixTime(), MQTT_ENERGY_PUBLISH_ALIGN_SECONDS);
         }
@@ -3116,7 +3129,6 @@ namespace Mqtt
     enum class DeliveryState : uint8_t { Pending, Confirmed, Failed };
 
     static DeliveryState _deliveryState(const PendingDelivery& delivery) {
-        if (!delivery.active) return DeliveryState::Failed;
         if (_probedNet.isConfirmed(delivery.ticket)) return DeliveryState::Confirmed;
         if (_probedNet.isLost(delivery.ticket)) return DeliveryState::Failed;
         if (millis64() - delivery.sentMillis > MQTT_DELIVERY_CONFIRM_TIMEOUT_MS) return DeliveryState::Failed;
@@ -3195,10 +3207,12 @@ namespace Mqtt
             return;
         }
 
-        // The minute held one boundary ago never made it out live (a live success clears it in _publishEnergy)
-        _flushHeldCapture();
-
         uint64_t boundary = _nextOfflineCaptureUnixSecond;
+
+        // A minute held from an earlier boundary was never confirmed live (_checkHeldCaptureDelivery
+        // clears it on confirmation). One held for this boundary is the live copy awaiting its PINGRESP.
+        if (_heldCaptureBoundary != boundary) _flushHeldCapture();
+
         _nextOfflineCaptureUnixSecond = MqttGridSchedule::nextAlignedBoundarySeconds(nowUnixSecond, MQTT_ENERGY_PUBLISH_ALIGN_SECONDS);
 
         // The live snapshot runs earlier in the same loop pass and may already have sent this boundary
