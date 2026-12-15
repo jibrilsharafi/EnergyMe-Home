@@ -189,7 +189,10 @@
             </span>
         </div>
         <p>Enable the cloud to receive firmware updates and monitor your energy use from anywhere.</p>
-        <button type="button" class="buttonForm" onclick="setCloudServices()" id="setCloudServicesButton" hidden disabled>Enable cloud</button>
+        <div class="cloud-switch-row">
+            <span id="cloudSwitchLabel">Cloud</span>
+            <button type="button" class="switch" role="switch" aria-checked="false" aria-labelledby="cloudSwitchLabel" onclick="setCloudServices()" id="setCloudServicesButton" hidden disabled><span class="switch-knob"></span></button>
+        </div>
         <p class="cloud-terms-notice">
             By enabling the cloud connection, you agree to the <a href="/cloud-terms" data-cloud-terms>EnergyMe Cloud Terms</a>.
             See the <a href="https://www.energyme.net/cloud-notice" target="_blank" rel="noopener noreferrer">Cloud Privacy Notice</a>.
@@ -1029,7 +1032,8 @@
         function renderCloudServices() {
             const button = document.getElementById('setCloudServicesButton');
             button.hidden = false;
-            button.textContent = _cloudEnabled ? 'Disable cloud' : 'Enable cloud';
+            button.setAttribute('aria-checked', String(!!_cloudEnabled));
+            document.getElementById('cloudSwitchLabel').textContent = _cloudEnabled ? 'Cloud on' : 'Cloud off';
 
             const link = document.getElementById('portalLink');
             const href = _cloudEnabled ? getPortalClaimUrl(_deviceId, _devBuild) : '';
@@ -1073,7 +1077,6 @@
             const button = document.getElementById("setCloudServicesButton");
             if (button.disabled || _cloudEnabled === null) return;
             button.disabled = true;
-            button.classList.add('loading');
 
             const enabled = !_cloudEnabled;
             try {
@@ -1087,7 +1090,6 @@
                 showStatus('Error: ' + error.message, 'error');
             } finally {
                 button.disabled = false;
-                button.classList.remove('loading');
             }
         }
 
