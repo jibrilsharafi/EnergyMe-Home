@@ -1541,6 +1541,9 @@ paths:
                   productName:
                     type: string
                     description: Product name for the page texts, e.g. "Home" or "Home Pro"
+                  ethernetAvailable:
+                    type: boolean
+                    description: True on products with an Ethernet port. The setup page shows its Ethernet section only then.
 
   /api/v1/network/wifi/diagnostics:
     get:
@@ -1648,6 +1651,43 @@ paths:
                   type: string
                   description: Secondary DNS. Optional.
                   example: "1.1.1.1"
+                ethernet:
+                  type: object
+                  description: |
+                    Optional Ethernet addressing, Home Pro only (400 on products without
+                    Ethernet). It is accepted under the same conditions as the WiFi fields,
+                    so the one setup request can also give a fixture without DHCP a static
+                    Ethernet address. The fields are validated with the same rules as
+                    `PUT /api/v1/network/ethernet/config`. Ethernet addressing is applied at
+                    boot, so a request carrying this block makes the device **restart** after
+                    saving, unlike a WiFi-only request. Omit the block to leave the stored
+                    Ethernet configuration untouched.
+                  required:
+                    - useStaticIp
+                  properties:
+                    useStaticIp:
+                      type: boolean
+                      description: True for the static address below, false to store DHCP.
+                    ip:
+                      type: string
+                      description: Static IPv4 address. Required when `useStaticIp` is true.
+                      example: "192.168.1.60"
+                    subnet:
+                      type: string
+                      description: Subnet mask. Defaults to `255.255.255.0` when omitted or empty.
+                      example: "255.255.255.0"
+                    gateway:
+                      type: string
+                      description: Gateway IPv4 address. Required when `useStaticIp` is true.
+                      example: "192.168.1.1"
+                    dns1:
+                      type: string
+                      description: Primary DNS. Optional, defaults to the gateway.
+                      example: "192.168.1.1"
+                    dns2:
+                      type: string
+                      description: Secondary DNS. Optional.
+                      example: "1.1.1.1"
             examples:
               home_network:
                 summary: Home WiFi
@@ -1669,9 +1709,21 @@ paths:
                   subnet: "255.255.255.0"
                   gateway: "192.168.1.1"
                   dns1: "192.168.1.1"
+              static_ethernet_ip:
+                summary: Home Pro on a wire without DHCP
+                value:
+                  ssid: "MyHomeNetwork"
+                  password: "mySecurePassword123"
+                  ethernet:
+                    useStaticIp: true
+                    ip: "192.168.1.60"
+                    subnet: "255.255.255.0"
+                    gateway: "192.168.1.1"
       responses:
         '200':
-          description: WiFi credentials successfully queued for connection attempt
+          description: |
+            WiFi credentials successfully queued for connection attempt. When an `ethernet`
+            block was supplied the device also restarts to apply it.
           content:
             application/json:
               schema:
