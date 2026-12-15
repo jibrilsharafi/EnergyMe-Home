@@ -10,7 +10,6 @@
     dialog.innerHTML = `
         <header class="cloud-terms-header">
             <div>
-                <span class="cloud-terms-draft">Draft for review</span>
                 <h2 id="cloudTermsTitle">EnergyMe Cloud Terms</h2>
             </div>
             <form method="dialog">

@@ -115,12 +115,6 @@
     line-height: 1.2;
 }
 
-.cloud-terms-draft {
-    color: #49675c;
-    font-size: .75rem;
-    font-weight: 600;
-}
-
 .cloud-terms-close {
     display: grid;
     place-items: center;
