@@ -7,10 +7,18 @@
 - [x] 1.5 Swagger and setup manual updated
 - [x] 1.6 The credential handoff rejects malformed or concurrent submissions, and static setup resets per-boot health state and moves an overlapping setup AP before applying the address
 
-## 2. Verification
+## 2. Ethernet static IP in the same request (Home Pro)
 
-- [x] 2.1 `pio test -e native` from WSL
-- [x] 2.2 `uv run --locked pytest utils/tests`
-- [x] 2.3 `pio run` for `esp32s3-dev`, `esp32s3-prod`, `esp32s3-dev-pro`, `esp32s3-prod-pro`
-- [x] 2.4 Code-review and simplification agents on the branch diff; findings triaged
-- [ ] 2.5 Dev-device e2e: static IP provisioning, wrong-subnet fallback to DHCP, DHCP path unchanged (exact steps in the PR)
+- [x] 2.1 Shared static-IP field parsing for the WiFi and Ethernet blocks
+- [x] 2.2 Host-tested decision for a request that carries an Ethernet block (`decideEthernetSetup`)
+- [x] 2.3 Credentials endpoint validates the `ethernet` block with `CustomEth` before queuing credentials, saves it after, then restarts
+- [x] 2.4 `ethernetAvailable` in the setup device info and an Ethernet advanced section on the setup page, shown on products with Ethernet only
+- [x] 2.5 Swagger and setup manual updated
+
+## 3. Verification
+
+- [x] 3.1 `pio test -e native` from WSL
+- [x] 3.2 `uv run --locked pytest utils/tests`
+- [x] 3.3 `pio run` for `esp32s3-dev`, `esp32s3-prod`, `esp32s3-dev-pro`, `esp32s3-prod-pro`
+- [x] 3.4 Code-review and simplification agents on the branch diff; findings triaged
+- [ ] 3.5 Dev-device e2e: static IP provisioning, Ethernet static IP on the Home Pro, Ethernet block refused on the Home, wrong-subnet fallback to DHCP, DHCP path unchanged (exact steps in the PR)

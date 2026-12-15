@@ -36,7 +36,7 @@ From **Connect it to WiFi**, the device scans for nearby networks and lists them
 
 1. Select your home Wi-Fi network from the list, or type its name in if it is hidden or didn't show up in the scan.
 2. Enter your Wi-Fi password (leave it blank for an open network).
-3. Optional: if the network has no DHCP server, open **Advanced: static IP** and enter the IP address, subnet mask and gateway. DNS is optional and defaults to the gateway. DHCP auto-recovery stays on.
+3. Optional: if the network has no DHCP server, open **Advanced: static IP** and enter the IP address, subnet mask and gateway. DNS is optional and defaults to the gateway. DHCP auto-recovery stays on. On a Home Pro, a second section, **Advanced: static IP for the Ethernet port**, does the same for the cable; the meter then restarts once to apply it.
 4. Tap **Connect**.
 5. The device joins your home network without restarting. The page reports the address to use afterwards, and the LED stops blinking blue and settles to **solid green** once connected.
 

@@ -58,3 +58,22 @@ The WiFi setup page SHALL offer an optional, collapsed static-IP section. When i
 
 - **WHEN** a static IP set during setup cannot reach the network
 - **THEN** DHCP auto-recovery and the boot-fail backstop can both return the device to DHCP, and a failed association returns to the setup AP as before
+
+### Requirement: The setup page can provision a static IPv4 address for the Ethernet port
+
+On products with Ethernet, the setup request SHALL accept an optional `ethernet` block carrying `useStaticIp` and the same address fields. It SHALL be validated by the Ethernet configuration module before the WiFi credentials are queued, so a bad block saves nothing. A block with `useStaticIp = false` SHALL clear a stored static Ethernet address. Without the block the stored Ethernet configuration SHALL NOT change. A product without Ethernet SHALL refuse the block with 400 instead of ignoring it.
+
+#### Scenario: Ethernet static IP submitted during setup
+
+- **WHEN** an installer on a Home Pro opens the Ethernet advanced section and submits valid IP, subnet and gateway with the WiFi credentials
+- **THEN** the Ethernet configuration is stored with `useStaticIp = true` and the device restarts to apply it
+
+#### Scenario: Invalid Ethernet block
+
+- **WHEN** the `ethernet` block has an invalid address or is not an object
+- **THEN** the request is rejected with 400 and neither the WiFi credentials nor the Ethernet configuration are saved
+
+#### Scenario: Ethernet block on a product without Ethernet
+
+- **WHEN** the request carries an `ethernet` block on a Home
+- **THEN** it is rejected with 400 and nothing is saved
