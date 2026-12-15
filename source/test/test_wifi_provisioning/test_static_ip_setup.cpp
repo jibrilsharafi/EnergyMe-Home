@@ -110,6 +110,13 @@ static void test_static_addressing_must_form_a_reachable_network(void) {
     TEST_ASSERT_FALSE(isUsableStaticAddressing(host, 0xC0A802FFu, mask24));     // Gateway is the broadcast
 }
 
+static void test_ethernet_setup_is_accepted_only_on_products_with_ethernet(void) {
+    TEST_ASSERT_EQUAL(EthernetSetupDecision::NOT_REQUESTED, decideEthernetSetup(false, true));
+    TEST_ASSERT_EQUAL(EthernetSetupDecision::NOT_REQUESTED, decideEthernetSetup(false, false));
+    TEST_ASSERT_EQUAL(EthernetSetupDecision::ACCEPT, decideEthernetSetup(true, true));
+    TEST_ASSERT_EQUAL(EthernetSetupDecision::REJECT_NO_ETHERNET, decideEthernetSetup(true, false));
+}
+
 void runStaticIpSetupTests(void) {
     RUN_TEST(test_setup_defaults_to_dhcp_with_the_page_subnet);
     RUN_TEST(test_blank_subnet_and_dns_take_the_defaults);
@@ -118,4 +125,5 @@ void runStaticIpSetupTests(void) {
     RUN_TEST(test_disabled_setup_is_left_untouched);
     RUN_TEST(test_ap_overlap_with_setup_static_network_is_detected);
     RUN_TEST(test_static_addressing_must_form_a_reachable_network);
+    RUN_TEST(test_ethernet_setup_is_accepted_only_on_products_with_ethernet);
 }

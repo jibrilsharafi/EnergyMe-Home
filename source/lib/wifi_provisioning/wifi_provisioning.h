@@ -278,4 +278,16 @@ bool shouldMoveApForStatic(uint32_t apAddress, uint8_t apCidr,
 // be unreachable, e.g. a gateway typed from a different LAN.
 bool isUsableStaticAddressing(uint32_t address, uint32_t gateway, uint32_t netmask);
 
+// What the setup request does with its optional Ethernet static-IP block. Ethernet
+// only exists on some products, so a request that asks for it on a product without
+// it is refused rather than silently dropped: the installer would otherwise believe
+// an address was provisioned.
+enum class EthernetSetupDecision {
+    NOT_REQUESTED,        // No Ethernet block: nothing to do, stored config untouched
+    ACCEPT,               // Validate with the Ethernet configuration module and store it
+    REJECT_NO_ETHERNET,   // Product has no Ethernet hardware
+};
+
+EthernetSetupDecision decideEthernetSetup(bool requested, bool productHasEthernet);
+
 }  // namespace WifiProvisioning
