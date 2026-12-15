@@ -591,6 +591,68 @@ namespace CustomServer
         return false;
     }
 
+    // Reads the setup page's static-IP fields (ip, gateway, subnet, dns1, dns2) from
+    // `source` into `setup` and applies the setup defaults. Shared by the WiFi block and
+    // the Ethernet block of the credentials request so both obey the same field rules.
+    // The address rules themselves stay in the configuration modules.
+    static bool _parseStaticIpSetup(JsonVariantConst source, WifiProvisioning::StaticIpSetup &setup)
+    {
+        WifiProvisioning::initStaticIpSetup(setup);
+        setup.enabled = true;
+
+        struct StaticIpField {
+            const char *name;
+            char *destination;
+            size_t destinationSize;
+            bool required;
+        };
+        const StaticIpField fields[] = {
+            {"ip", setup.ip, sizeof(setup.ip), true},
+            {"gateway", setup.gateway, sizeof(setup.gateway), true},
+            {"subnet", setup.subnet, sizeof(setup.subnet), false},
+            {"dns1", setup.dns1, sizeof(setup.dns1), false},
+            {"dns2", setup.dns2, sizeof(setup.dns2), false},
+        };
+
+        // Validate types and lengths before copying: a 16-byte destination
+        // would otherwise silently truncate an overlong value into a valid
+        // address. Missing optional fields keep the setup defaults.
+        for (const StaticIpField &field : fields)
+        {
+            JsonVariantConst value = source[field.name];
+            if (value.isNull())
+            {
+                if (field.required)
+                {
+                    LOG_WARNING("Missing static IP field: %s", field.name);
+                    return false;
+                }
+                continue;
+            }
+            if (!value.is<const char*>())
+            {
+                LOG_WARNING("Static IP field is not a string: %s", field.name);
+                return false;
+            }
+
+            const char *text = value.as<const char*>();
+            JsonString jsonText = value.as<JsonString>();
+            // The JsonString length is authoritative: `strlen` would stop at an
+            // embedded NUL and could turn a malformed value into a valid address.
+            if (jsonText.size() >= field.destinationSize ||
+                jsonText.size() != strlen(text) ||
+                (field.required && text[0] == '\0'))
+            {
+                LOG_WARNING("Invalid static IP field length: %s", field.name);
+                return false;
+            }
+            snprintf(field.destination, field.destinationSize, "%s", text);
+        }
+
+        WifiProvisioning::normalizeStaticIpSetup(setup);
+        return true;
+    }
+
     // Helper function to validate HTTP method
     // We cannot do setMethod since it makes all PUT requests fail (404) for some weird reason
     // It is not too bad anyway since like this we have full control over the response
@@ -2587,62 +2649,11 @@ namespace CustomServer
                 if (useStaticIp)
                 {
                     WifiProvisioning::StaticIpSetup staticSetup;
-                    WifiProvisioning::initStaticIpSetup(staticSetup);
-                    staticSetup.enabled = true;
-
-                    struct StaticIpField {
-                        const char *name;
-                        char *destination;
-                        size_t destinationSize;
-                        bool required;
-                    };
-                    const StaticIpField fields[] = {
-                        {"ip", staticSetup.ip, sizeof(staticSetup.ip), true},
-                        {"gateway", staticSetup.gateway, sizeof(staticSetup.gateway), true},
-                        {"subnet", staticSetup.subnet, sizeof(staticSetup.subnet), false},
-                        {"dns1", staticSetup.dns1, sizeof(staticSetup.dns1), false},
-                        {"dns2", staticSetup.dns2, sizeof(staticSetup.dns2), false},
-                    };
-
-                    // Validate types and lengths before copying: a 16-byte destination
-                    // would otherwise silently truncate an overlong value into a valid
-                    // address. Missing optional fields keep the setup defaults.
-                    for (const StaticIpField &field : fields)
+                    if (!_parseStaticIpSetup(doc, staticSetup))
                     {
-                        JsonVariant value = doc[field.name];
-                        if (value.isNull())
-                        {
-                            if (field.required)
-                            {
-                                LOG_WARNING("Missing static IP field: %s", field.name);
-                                _sendErrorResponse(request, HTTP_CODE_BAD_REQUEST, "Invalid static IP configuration");
-                                return;
-                            }
-                            continue;
-                        }
-                        if (!value.is<const char*>())
-                        {
-                            LOG_WARNING("Static IP field is not a string: %s", field.name);
-                            _sendErrorResponse(request, HTTP_CODE_BAD_REQUEST, "Invalid static IP configuration");
-                            return;
-                        }
-
-                        const char *text = value.as<const char*>();
-                        JsonString jsonText = value.as<JsonString>();
-                        // The JsonString length is authoritative: `strlen` would stop at an
-                        // embedded NUL and could turn a malformed value into a valid address.
-                        if (jsonText.size() >= field.destinationSize ||
-                            jsonText.size() != strlen(text) ||
-                            (field.required && text[0] == '\0'))
-                        {
-                            LOG_WARNING("Invalid static IP field length: %s", field.name);
-                            _sendErrorResponse(request, HTTP_CODE_BAD_REQUEST, "Invalid static IP configuration");
-                            return;
-                        }
-                        snprintf(field.destination, field.destinationSize, "%s", text);
+                        _sendErrorResponse(request, HTTP_CODE_BAD_REQUEST, "Invalid static IP configuration");
+                        return;
                     }
-
-                    WifiProvisioning::normalizeStaticIpSetup(staticSetup);
 
                     // Reuse the Configuration page's JSON validation rather than a
                     // second copy of its rules. Full mode: every field is supplied here.
