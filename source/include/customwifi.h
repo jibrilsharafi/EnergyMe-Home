@@ -239,8 +239,12 @@ namespace CustomWifi
     // supplied (the setup page's advanced static-IP block), it is saved and applied
     // only after the credential write succeeds, so the first association attempt
     // already uses it. Null leaves the stored network configuration untouched.
+    // A non-null `restartReason` (a string literal) makes the WiFi task restart the device
+    // once it has finished processing this submission, so a restart cannot overtake the
+    // credential and static-IP writes the way a restart requested by the caller would.
     bool setCredentials(const char* ssid, const char* password,
-                        const WifiConfiguration *networkConfig = nullptr);
+                        const WifiConfiguration *networkConfig = nullptr,
+                        const char *restartReason = nullptr);
 
     // Network configuration management - direct struct operations
     bool getConfiguration(WifiConfiguration &config);

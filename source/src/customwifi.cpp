@@ -76,6 +76,7 @@ namespace CustomWifi
   // succeeds, so a rejected write cannot leave a half-provisioned network config.
   static WifiConfiguration _pendingNetworkConfig;
   static bool _hasPendingNetworkConfig = false;
+  static const char *_pendingRestartReason = nullptr;
 
   // Guards the credential + network-config handoff between the web-server task and
   // the WiFi task. A second submission is rejected while one is still queued.
@@ -782,7 +783,8 @@ namespace CustomWifi
   static bool _takePendingCredentials(char *ssid, size_t ssidSize,
                                       char *password, size_t passwordSize,
                                       WifiConfiguration &networkConfig,
-                                      bool &hasNetworkConfig)
+                                      bool &hasNetworkConfig,
+                                      const char *&restartReason)
   {
     if (!acquireMutex(&_pendingCredentialsMutex))
     {
@@ -800,9 +802,11 @@ namespace CustomWifi
     snprintf(password, passwordSize, "%s", _pendingPassword);
     hasNetworkConfig = _hasPendingNetworkConfig;
     if (hasNetworkConfig) networkConfig = _pendingNetworkConfig;
+    restartReason = _pendingRestartReason;
 
     _hasPendingCredentials = false;
     _hasPendingNetworkConfig = false;
+    _pendingRestartReason = nullptr;
     memset(_pendingSSID, 0, sizeof(_pendingSSID));
     memset(_pendingPassword, 0, sizeof(_pendingPassword));
     releaseMutex(&_pendingCredentialsMutex);
@@ -993,10 +997,12 @@ namespace CustomWifi
           char pendingPassword[WIFI_PASSWORD_BUFFER_SIZE];
           WifiConfiguration pendingNetworkConfig;
           bool hasPendingNetworkConfig = false;
+          const char *restartReason = nullptr;
 
           if (_takePendingCredentials(pendingSSID, sizeof(pendingSSID),
                                       pendingPassword, sizeof(pendingPassword),
-                                      pendingNetworkConfig, hasPendingNetworkConfig))
+                                      pendingNetworkConfig, hasPendingNetworkConfig,
+                                      restartReason))
           {
             LOG_INFO("Processing new WiFi credentials for SSID: %s", pendingSSID);
             _resetOutageLog();
@@ -1098,6 +1104,9 @@ namespace CustomWifi
 
               _startStaAttempt();
             }
+
+            // After the write and any setup static IP, so the restart cannot lose them.
+            if (restartReason != nullptr) setRestartSystem(restartReason);
           }
         }
 
@@ -1296,7 +1305,8 @@ namespace CustomWifi
   }
 
   bool setCredentials(const char* ssid, const char* password,
-                      const WifiConfiguration *networkConfig)
+                      const WifiConfiguration *networkConfig,
+                      const char *restartReason)
   {
     // Validate inputs
     if (!ssid || !isStringLengthValid(ssid, 1, WIFI_SSID_BUFFER_SIZE - 1))
@@ -1361,6 +1371,7 @@ namespace CustomWifi
 
     _hasPendingNetworkConfig = networkConfig != nullptr;
     if (_hasPendingNetworkConfig) _pendingNetworkConfig = *networkConfig;
+    _pendingRestartReason = restartReason;
     releaseMutex(&_pendingCredentialsMutex);
 
     // Notify WiFi task to process new credentials

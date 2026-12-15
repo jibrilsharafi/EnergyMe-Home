@@ -2734,22 +2734,28 @@ namespace CustomServer
                     }
                 }
 
-                if (!CustomWifi::setCredentials(ssid, password, useStaticIp ? &networkConfig : nullptr))
+                // Ethernet first: its addressing is applied at boot, and the WiFi task restarts the
+                // device itself once it has stored the credentials, so the restart cannot
+                // overtake either write.
+                if (setEthernet && !CustomEth::setConfigurationFromJson(ethernetDoc, false))
                 {
-                    _sendErrorResponse(request, HTTP_CODE_INTERNAL_SERVER_ERROR, "Failed to save credentials for the specified network. Please verify them and try again.");
+                    _sendErrorResponse(request, HTTP_CODE_INTERNAL_SERVER_ERROR, "The Ethernet settings could not be saved. Please try again.");
+                    return;
+                }
+
+                if (!CustomWifi::setCredentials(ssid, password, useStaticIp ? &networkConfig : nullptr,
+                                                setEthernet ? "Restart to apply Ethernet configuration from setup" : nullptr))
+                {
+                    _sendErrorResponse(request, HTTP_CODE_INTERNAL_SERVER_ERROR, setEthernet
+                        ? "The Ethernet settings were saved but the WiFi credentials were not. Please submit again."
+                        : "Failed to save credentials for the specified network. Please verify them and try again.");
                     return;
                 }
 
                 if (setEthernet)
                 {
-                    if (!CustomEth::setConfigurationFromJson(ethernetDoc, false))
-                    {
-                        _sendErrorResponse(request, HTTP_CODE_INTERNAL_SERVER_ERROR, "WiFi credentials were accepted but the Ethernet settings could not be saved.");
-                        return;
-                    }
                     // Ethernet addressing is applied at boot, so this is the one setup path that restarts.
                     _sendSuccessResponse(request, "WiFi credentials and Ethernet settings saved. The device will restart to apply the Ethernet settings.");
-                    setRestartSystem("Restart to apply Ethernet configuration from setup");
                     return;
                 }
 
