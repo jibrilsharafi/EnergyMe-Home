@@ -890,6 +890,12 @@ class EnergyMeAPI {
 // Create global instance
 window.energyApi = new EnergyMeAPI();
 
+function getPortalClaimUrl(deviceId, devBuild) {
+    if (!deviceId) return '';
+    const base = devBuild ? 'https://portal-dev.energyme.net' : 'https://portal.energyme.net';
+    return base + '/devices/claim?device_id=' + encodeURIComponent(deviceId);
+}
+
 /**
  * Display name for an active network interface reported by the device.
  * @param {string} name - 'ethernet' | 'wifi' | 'none'

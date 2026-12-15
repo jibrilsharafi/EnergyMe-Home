@@ -953,3 +953,31 @@
         font-size: 20px;
     }
 }
+
+#portalInvite {
+    width: min(28rem, calc(100% - 32px));
+    box-sizing: border-box;
+    padding: 22px;
+    border: 1px solid #d5e7df;
+    border-radius: 16px;
+    color: #23332d;
+}
+
+#portalInvite::backdrop {
+    background-color: rgb(20 37 31 / 48%);
+}
+
+#portalInvite h2 {
+    margin: 0 0 10px;
+}
+
+.portal-invite-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 8px;
+}
+
+.portal-invite-actions .buttonForm {
+    margin-top: 0;
+}

@@ -31,6 +31,15 @@
         <a class="buttonNavigation" type="inner" href="/update">🚀 Update</a>
     </div>
 
+    <dialog id="portalInvite" aria-labelledby="portalInviteTitle">
+        <h2 id="portalInviteTitle">EnergyMe Portal</h2>
+        <p>Link your meter to check your energy use from anywhere. You can also do this later in Configuration.</p>
+        <form method="dialog" class="portal-invite-actions">
+            <button type="submit" class="buttonForm" autofocus>Not now</button>
+            <a id="portalInviteLink" class="portal-action" target="_blank" rel="noopener noreferrer"><span aria-hidden="true">&#9729;&#65039;</span> Add to EnergyMe Portal <span aria-hidden="true">&#8250;</span></a>
+        </form>
+    </dialog>
+
     <!-- Energy Flow Diagram - Simple Layout -->
     <div id="energy-flow-section" class="section-box energy-flow-section">
         <div class="power-flow">
@@ -710,8 +719,40 @@
     // ============================================================================
     // PAGE STARTUP
     // ============================================================================
+    async function offerPortalAfterSetup() {
+        if (window.location.hash !== '#portal-offer') return;
+        history.replaceState(history.state, '', window.location.pathname + window.location.search);
+
+        const deadline = Date.now() + 30000;
+        while (Date.now() < deadline) {
+            try {
+                // The meter starts cloud MQTT after first setup. Its boot counter confirms a successful connection.
+                const statistics = await energyApi.getSystemStatistics();
+                if (statistics.mqtt?.connections > 0) {
+                    const { enabled } = await energyApi.getMqttCloudServices();
+                    if (!enabled) return;
+                    const info = await energyApi.getSystemInfo();
+                    const device = info.static?.device;
+                    const href = getPortalClaimUrl(device?.id, device?.devBuild);
+                    if (!href) return;
+
+                    const dialog = document.getElementById('portalInvite');
+                    const link = document.getElementById('portalInviteLink');
+                    link.href = href;
+                    link.addEventListener('click', () => dialog.close(), { once: true });
+                    dialog.showModal();
+                    return;
+                }
+            } catch (error) {
+                // The meter may still be bringing the connection up or restarting after setup.
+            }
+            await new Promise(resolve => setTimeout(resolve, 2000));
+        }
+    }
+
     document.addEventListener('DOMContentLoaded', async () => {
         ChartHelpers.initSparkline();
+        offerPortalAfterSetup();
 
         // First, so a Pro does not read "Home" for the whole init; not awaited, because the
         // label is cosmetic and must not delay the meter data.

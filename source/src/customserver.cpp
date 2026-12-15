@@ -1272,6 +1272,9 @@ namespace CustomServer
         _onOpenDuringSession("/js/tooltip.js", HTTP_GET, [etag](AsyncWebServerRequest *request) {
             _sendStaticWithEtag(request, "application/javascript", EMBEDDED(tooltip_js), etag);
         });
+        _onOpenDuringSession("/js/cloud-terms.js", HTTP_GET, [etag](AsyncWebServerRequest *request) {
+            _sendStaticWithEtag(request, "application/javascript", EMBEDDED(cloud_terms_js), etag);
+        });
         _onOpenDuringSession("/js/reboot-wait.js", HTTP_GET, [etag](AsyncWebServerRequest *request) {
             _sendStaticWithEtag(request, "application/javascript", EMBEDDED(reboot_wait_js), etag);
         });
@@ -1331,6 +1334,9 @@ namespace CustomServer
         // By name too, for "Run setup again" from the configuration page.
         server.on("/setup", HTTP_GET, [etag](AsyncWebServerRequest *request) {
             _sendStaticWithEtag(request, "text/html", EMBEDDED(setup_html), etag);
+        });
+        server.on("/cloud-terms", HTTP_GET, [etag](AsyncWebServerRequest *request) {
+            _sendStaticWithEtag(request, "text/html", EMBEDDED(cloud_terms_html), etag);
         });
 
         // Also reachable by name, so a provisioned device can be re-pointed at another

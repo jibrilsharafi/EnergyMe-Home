@@ -35,6 +35,8 @@
         .choice.on { border-color: var(--logo-green); background: #f2fcf8; }
         .choice .dot { width: 20px; height: 20px; border-radius: 50%; border: 2px solid #b9c0c8; flex: none; margin-top: 2px; }
         .choice.on .dot { border: 6px solid var(--logo-green); }
+        .portal-hint { margin: 8px 0 0; color: #405752; font-size: .85rem; }
+        .recommended { color: #176653; font-size: .75rem; font-weight: 600; }
 
         .seg { display: flex; background: #ebedf0; border-radius: 12px; padding: 3px; gap: 3px; }
         .seg button { flex: 1; min-height: 40px; border: none; border-radius: 10px; background: transparent; font: inherit; font-weight: bold; color: #555; cursor: pointer; }
@@ -49,7 +51,6 @@
         .circuit-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; cursor: pointer; gap: 8px; }
         .circuit-head .name { font-weight: bold; }
         .circuit-head .meta { font-size: .85rem; color: #808080; }
-        .chip { font-size: .7rem; padding: 2px 8px; border-radius: 10px; background: #e8f7f1; color: var(--logo-dark-green); font-weight: bold; margin-left: 6px; vertical-align: middle; }
         .circuit-body { padding: 0 14px 14px; border-top: 1px solid #eee; }
         .ct-size { display: flex; gap: 8px; align-items: center; }
         .ct-size .seg { flex: 1; }
@@ -136,9 +137,28 @@
     <!-- Step 1: cloud -->
     <div class="section-box setup-box step" data-step="1">
         <h2>Cloud</h2>
-        <div class="choice" data-cloud="1"><span class="dot"></span><div><b>Cloud on</b><span class="chip">Recommended</span><div class="muted">Updates, remote access, portal</div></div></div>
-        <div class="choice" data-cloud="0"><span class="dot"></span><div><b>Local only</b><div class="muted">No remote updates or support</div></div></div>
-        <button class="skip-link" id="skipSetup">Skip setup</button>
+        <div class="choice" data-cloud="1">
+            <span class="dot"></span>
+            <div>
+                <div class="cloud-heading">
+                    <b>Use cloud</b>
+                    <small class="recommended">Recommended</small>
+                    <span class="info-tooltip cloud-security-help">
+                        <button type="button" class="cloud-security" onclick="toggleTooltip(this, event)" title="TLS encrypts data in transit. Each meter has a unique device certificate.">
+                            Encrypted connection <span class="cloud-security-info" aria-hidden="true">i</span>
+                        </button>
+                        <span class="info-tooltip-popover cloud-security-popover" role="tooltip">TLS encrypts data as it travels between your meter and EnergyMe Cloud. Each meter has its own unique device certificate, which the cloud uses to verify the meter’s identity.</span>
+                    </span>
+                </div>
+                <p class="portal-hint">Get firmware updates and link your meter to <strong>EnergyMe Portal</strong> after setup to check your energy use from anywhere.</p>
+                <p class="cloud-terms-notice">By enabling the cloud connection, you agree to the <a href="/cloud-terms" data-cloud-terms>EnergyMe Cloud Terms</a>.</p>
+            </div>
+        </div>
+        <div class="choice" data-cloud="0">
+            <span class="dot"></span>
+            <div><b>Local only</b><div class="muted">Check your energy use on your local network.</div></div>
+        </div>
+        <button class="skip-link" id="skipSetup" disabled>Skip setup</button>
     </div>
 
     <!-- Step 2: supply -->
@@ -188,6 +208,7 @@
 
     <script src="/js/api-client.js"></script>
     <script src="/js/tooltip.js"></script>
+    <script src="/js/cloud-terms.js"></script>
     <script>
     (() => {
         const api = window.energyApi;
@@ -212,7 +233,7 @@
             </div></span>`;
         let CHANNELS = 16; // read from the meter at boot (17 on some boards)
 
-        const S = { pick: {}, checking: {}, step: 1, cloud: true, vp: 1, noNeutral: false, supply: 'single', circuits: [], open: null, channels: [], poll: null };
+        const S = { pick: {}, checking: {}, step: 1, cloud: false, firstSetup: false, vp: 1, noNeutral: false, supply: 'single', circuits: [], open: null, channels: [], poll: null };
         // Without neutral a single-phase load sits between two lines: phase n is the pair starting at line n
         const PAIR = { 1: 'L1-L2', 2: 'L2-L3', 3: 'L3-L1' };
         const $ = id => document.getElementById(id);
@@ -427,13 +448,18 @@
                 el.textContent = S.noNeutral ? PAIR[el.dataset.vp] : `L${el.dataset.vp}`;
             });
             $('backBtn').classList.toggle('hidden', S.step === 1);
-            $('nextBtn').textContent = S.step === lastStep() ? 'Finish' : 'Next';
+            const finishLabel = S.cloud ? 'Finish & enable cloud' : 'Finish';
+            $('nextBtn').textContent = S.step === lastStep() ? finishLabel : 'Next';
             if (S.step === 3) renderCircuits();
             if (scroll) window.scrollTo(0, 0);
         }
 
         // ---- events -------------------------------------------------------------
-        document.querySelectorAll('[data-cloud]').forEach(el => el.onclick = () => { S.cloud = el.dataset.cloud === '1'; render(); });
+        document.querySelectorAll('[data-cloud]').forEach(el => el.onclick = event => {
+            if (event.target.closest('a, button')) return;
+            S.cloud = el.dataset.cloud === '1';
+            render();
+        });
         document.querySelectorAll('[data-supply]').forEach(el => el.onclick = () => { S.supply = el.dataset.supply; fitSupply(); render(); });
         document.querySelectorAll('#vpSeg button').forEach(el => el.onclick = () => { S.vp = +el.dataset.vp; render(); });
         $('noNeutral').onchange = e => { S.noNeutral = e.target.checked; render(); };
@@ -533,6 +559,11 @@
             }
         }
 
+        async function completeSetup(cloudServices) {
+            await api.post('setup/complete', { cloudServices });
+            window.location.href = cloudServices && S.firstSetup ? '/#portal-offer' : '/';
+        }
+
         $('nextBtn').onclick = async () => {
             const btn = $('nextBtn');
             btn.disabled = true;
@@ -546,8 +577,7 @@
                         if (msg && !confirm(`${msg} The check stops when you finish. Finish anyway?`)) return;
                     }
                     await saveStep(S.step);
-                    await api.post('setup/complete', { cloudServices: S.cloud });
-                    window.location.href = '/';
+                    await completeSetup(S.cloud);
                     return;
                 }
                 await saveStep(S.step);
@@ -559,9 +589,14 @@
                 toastError(err.message || 'Could not save. Try again.');
             } finally { btn.disabled = false; }
         };
-        $('skipSetup').onclick = async () => {
-            try { await api.post('setup/complete', { cloudServices: S.cloud }); window.location.href = '/'; }
-            catch (err) { toastError('Could not save. Try again.'); }
+        $('skipSetup').onclick = async event => {
+            const button = event.currentTarget;
+            button.disabled = true;
+            try { await completeSetup(S.firstSetup ? false : undefined); }
+            catch (err) {
+                button.disabled = false;
+                toastError('Could not save. Try again.');
+            }
         };
         function startPolling() { clearInterval(S.poll); pollLines(); S.poll = setInterval(pollLines, 3000); }
         $('backBtn').onclick = () => {
@@ -577,6 +612,9 @@
                     api.get('mqtt/cloud-services'), api.get('ade7953/voltage-phase'), api.get('ade7953/channel'), api.get('setup/status'),
                 ]);
                 S.cloud = !!cloud.enabled;
+                S.firstSetup = !status.setupDone;
+                $('skipSetup').textContent = S.firstSetup ? 'Skip setup (local only)' : 'Skip setup';
+                $('skipSetup').disabled = false;
                 S.vp = vp.voltagePhase || 1;
                 S.noNeutral = !!vp.noNeutral;
                 S.channels = chans;

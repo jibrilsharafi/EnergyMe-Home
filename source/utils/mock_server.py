@@ -557,6 +557,8 @@ class MockHandler(http.server.SimpleHTTPRequestHandler):
             self.serve_html_file('html/index.html')
         elif path == '/setup':
             self.serve_html_file('html/setup.html')
+        elif path == '/cloud-terms':
+            self.serve_html_file('html/cloud-terms.html')
         elif path == '/info':
             self.serve_html_file('html/info.html')
         elif path == '/configuration':

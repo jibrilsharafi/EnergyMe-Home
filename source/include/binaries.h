@@ -75,6 +75,11 @@ extern const char wifi_setup_html_end[]    asm("_binary_html_wifi_setup_html_end
 extern const char password_setup_html[]        asm("_binary_html_password_setup_html_start");
 extern const char password_setup_html_end[]    asm("_binary_html_password_setup_html_end");
 
+extern const char cloud_terms_js[]         asm("_binary_js_cloud_terms_js_start");
+extern const char cloud_terms_js_end[]     asm("_binary_js_cloud_terms_js_end");
+extern const char cloud_terms_html[]       asm("_binary_html_cloud_terms_html_start");
+extern const char cloud_terms_html_end[]   asm("_binary_html_cloud_terms_html_end");
+
 // Swagger / favicon
 extern const char swagger_yaml[]     asm("_binary_resources_swagger_yaml_start");
 extern const char swagger_yaml_end[] asm("_binary_resources_swagger_yaml_end");
