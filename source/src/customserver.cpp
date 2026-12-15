@@ -2752,14 +2752,9 @@ namespace CustomServer
                     return;
                 }
 
-                if (setEthernet)
-                {
-                    // Ethernet addressing is applied at boot, so this is the one setup path that restarts.
-                    _sendSuccessResponse(request, "WiFi credentials and Ethernet settings saved. The device will restart to apply the Ethernet settings.");
-                    return;
-                }
-
-                _sendSuccessResponse(request, "WiFi credentials saved. Connecting to the new network without restarting - poll /api/v1/network/wifi/status for the result.");
+                _sendSuccessResponse(request, setEthernet
+                    ? "WiFi credentials and Ethernet settings saved. The device will restart to apply the Ethernet settings."
+                    : "WiFi credentials saved. Connecting to the new network without restarting - poll /api/v1/network/wifi/status for the result.");
             };
 
         // Open twin first, so it wins by insertion order when the filter passes.
