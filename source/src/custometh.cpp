@@ -64,7 +64,7 @@ namespace CustomEth
     static void _onNetworkEvent(arduino_event_id_t event);
     static void _ethTask(void *parameter);
     static void _loadConfiguration();
-    static void _saveConfigurationToPreferences(const EthConfiguration &config);
+    static bool _saveConfigurationToPreferences(const EthConfiguration &config);
     static void _applyStaticConfiguration();
     static bool _validateJsonConfiguration(JsonDocument &jsonDocument, bool partial);
     static bool _validateConfiguration(const EthConfiguration &config);
@@ -545,7 +545,7 @@ namespace CustomEth
         _configuration = config;
         releaseMutex(&_configMutex);
 
-        _saveConfigurationToPreferences(config);
+        if (!_saveConfigurationToPreferences(config)) return false;
 
         LOG_DEBUG("Ethernet configuration set");
         return true;
@@ -687,14 +687,14 @@ namespace CustomEth
         LOG_DEBUG("Ethernet configuration loaded");
     }
 
-    static void _saveConfigurationToPreferences(const EthConfiguration &config)
+    static bool _saveConfigurationToPreferences(const EthConfiguration &config)
     {
         // First write creates eth_ns (lazy) - this never runs on a Home device
         // because the endpoints are product-gated and begin() no-ops there.
         Preferences preferences;
         if (!preferences.begin(PREFERENCES_NAMESPACE_ETH, false)) {
             LOG_ERROR("Failed to open Preferences namespace for Ethernet");
-            return;
+            return false;
         }
 
         preferences.putBool(ETH_CONFIG_USE_STATIC_KEY, config.useStaticIp);
@@ -706,6 +706,7 @@ namespace CustomEth
 
         preferences.end();
         LOG_DEBUG("Ethernet configuration saved to Preferences");
+        return true;
     }
 
     static void _applyStaticConfiguration()
