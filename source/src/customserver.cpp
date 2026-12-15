@@ -2547,6 +2547,7 @@ namespace CustomServer
             doc["productName"] = PRODUCT_NAME;
             doc["firmwareVersion"] = FIRMWARE_BUILD_VERSION;
             doc["uptime"] = millis64();
+            doc["ethernetAvailable"] = globalHwProfile->hasEthernet;
 
             // The credentials POST answers as soon as the request is queued, so its 200 says
             // nothing about whether the driver accepted the write. This is where the client
@@ -2674,8 +2675,85 @@ namespace CustomServer
                     }
                 }
 
-                if (CustomWifi::setCredentials(ssid, password, useStaticIp ? &networkConfig : nullptr)) _sendSuccessResponse(request, "WiFi credentials saved. Connecting to the new network without restarting - poll /api/v1/network/wifi/status for the result.");
-                else _sendErrorResponse(request, HTTP_CODE_INTERNAL_SERVER_ERROR, "Failed to save credentials for the specified network. Please verify them and try again.");
+                // Optional Ethernet static-IP block (Home Pro). Same carve-out and gating as
+                // the WiFi block above: this handler is the only thing opened. The address
+                // rules are the Ethernet configuration module's, not a second copy.
+                JsonVariant ethernetValue = doc["ethernet"];
+                const WifiProvisioning::EthernetSetupDecision ethernetDecision =
+                    WifiProvisioning::decideEthernetSetup(!ethernetValue.isNull(), globalHwProfile->hasEthernet);
+                if (ethernetDecision == WifiProvisioning::EthernetSetupDecision::REJECT_NO_ETHERNET)
+                {
+                    _sendErrorResponse(request, HTTP_CODE_BAD_REQUEST, "Ethernet is not available on this product");
+                    return;
+                }
+                const bool setEthernet = ethernetDecision == WifiProvisioning::EthernetSetupDecision::ACCEPT;
+                JsonDocument ethernetDoc(&allocator);
+                if (setEthernet)
+                {
+                    JsonVariant ethernetUseStatic = ethernetValue["useStaticIp"];
+                    if (!ethernetValue.is<JsonObject>() || !ethernetUseStatic.is<bool>())
+                    {
+                        _sendErrorResponse(request, HTTP_CODE_BAD_REQUEST, "Invalid 'ethernet' field");
+                        return;
+                    }
+
+                    if (ethernetUseStatic.as<bool>())
+                    {
+                        WifiProvisioning::StaticIpSetup ethernetSetup;
+                        if (!_parseStaticIpSetup(ethernetValue, ethernetSetup))
+                        {
+                            _sendErrorResponse(request, HTTP_CODE_BAD_REQUEST, "Invalid Ethernet static IP configuration");
+                            return;
+                        }
+                        ethernetDoc["useStaticIp"] = true;
+                        ethernetDoc["ip"] = ethernetSetup.ip;
+                        ethernetDoc["gateway"] = ethernetSetup.gateway;
+                        ethernetDoc["subnet"] = ethernetSetup.subnet;
+                        ethernetDoc["dns1"] = ethernetSetup.dns1;
+                        ethernetDoc["dns2"] = ethernetSetup.dns2;
+                    }
+                    else
+                    {
+                        // Explicit DHCP: clears a static address stored earlier.
+                        ethernetDoc["useStaticIp"] = false;
+                        ethernetDoc["ip"] = "";
+                        ethernetDoc["gateway"] = "";
+                        ethernetDoc["subnet"] = "";
+                        ethernetDoc["dns1"] = "";
+                        ethernetDoc["dns2"] = "";
+                    }
+
+                    // Dry run, so a bad Ethernet block is refused before the WiFi
+                    // credentials are queued.
+                    EthConfiguration ethernetCheck;
+                    if (!CustomEth::getConfiguration(ethernetCheck) ||
+                        !CustomEth::configurationFromJson(ethernetDoc, ethernetCheck, false))
+                    {
+                        _sendErrorResponse(request, HTTP_CODE_BAD_REQUEST, "Invalid Ethernet static IP configuration");
+                        return;
+                    }
+                }
+
+                if (!CustomWifi::setCredentials(ssid, password, useStaticIp ? &networkConfig : nullptr))
+                {
+                    _sendErrorResponse(request, HTTP_CODE_INTERNAL_SERVER_ERROR, "Failed to save credentials for the specified network. Please verify them and try again.");
+                    return;
+                }
+
+                if (setEthernet)
+                {
+                    if (!CustomEth::setConfigurationFromJson(ethernetDoc, false))
+                    {
+                        _sendErrorResponse(request, HTTP_CODE_INTERNAL_SERVER_ERROR, "WiFi credentials were accepted but the Ethernet settings could not be saved.");
+                        return;
+                    }
+                    // Ethernet addressing is applied at boot, so this is the one setup path that restarts.
+                    _sendSuccessResponse(request, "WiFi credentials and Ethernet settings saved. The device will restart to apply the Ethernet settings.");
+                    setRestartSystem("Restart to apply Ethernet configuration from setup");
+                    return;
+                }
+
+                _sendSuccessResponse(request, "WiFi credentials saved. Connecting to the new network without restarting - poll /api/v1/network/wifi/status for the result.");
             };
 
         // Open twin first, so it wins by insertion order when the filter passes.
