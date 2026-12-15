@@ -152,6 +152,32 @@
                     </div>
                 </div>
             </details>
+            <details id="eth-advanced" class="row-gap" style="display:none;">
+                <summary>Advanced: static IP for the Ethernet port</summary>
+                <div class="static-fields">
+                    <div>
+                        <label class="form-label" for="eth-ip">IP address</label>
+                        <input class="form-input" style="width:100%;" type="text" id="eth-ip" name="eth-ip"
+                            inputmode="decimal" maxlength="15" placeholder="192.168.1.60">
+                    </div>
+                    <div>
+                        <label class="form-label" for="eth-subnet">Subnet mask</label>
+                        <input class="form-input" style="width:100%;" type="text" id="eth-subnet" name="eth-subnet"
+                            inputmode="decimal" maxlength="15" value="255.255.255.0">
+                    </div>
+                    <div>
+                        <label class="form-label" for="eth-gateway">Gateway</label>
+                        <input class="form-input" style="width:100%;" type="text" id="eth-gateway" name="eth-gateway"
+                            inputmode="decimal" maxlength="15" placeholder="192.168.1.1">
+                    </div>
+                    <div>
+                        <label class="form-label" for="eth-dns">DNS (optional)</label>
+                        <input class="form-input" style="width:100%;" type="text" id="eth-dns" name="eth-dns"
+                            inputmode="decimal" maxlength="15" placeholder="192.168.1.1">
+                    </div>
+                    <p class="muted" style="margin:0;">The meter restarts once to apply this.</p>
+                </div>
+            </details>
             <div class="stack">
                 <button id="submit" class="buttonForm" type="submit">Connect</button>
                 <button id="back-2" class="buttonForm" type="button">Back</button>
@@ -164,7 +190,7 @@
         <h2>Connecting</h2>
         <p>The meter is joining <strong id="work-ssid">your network</strong>.</p>
         <div class="status-box visible status-info">
-            <span class="spinner"></span> Waiting for it to associate. This takes a few seconds.
+            <span class="spinner"></span> <span id="work-note">Waiting for it to associate. This takes a few seconds.</span>
         </div>
         <p class="muted led-legend">
             <span><span class="led led-blue"></span> Blinking blue means it is still working.</span>
@@ -221,6 +247,11 @@
             var passwordEl = document.getElementById('password');
             var staticAdvancedEl = document.getElementById('static-advanced');
             var staticIpEl = document.getElementById('static-ip');
+            var ethAdvancedEl = document.getElementById('eth-advanced');
+            var ethIpEl = document.getElementById('eth-ip');
+            var ethSubnetEl = document.getElementById('eth-subnet');
+            var ethGatewayEl = document.getElementById('eth-gateway');
+            var ethDnsEl = document.getElementById('eth-dns');
             var staticSubnetEl = document.getElementById('static-subnet');
             var staticGatewayEl = document.getElementById('static-gateway');
             var staticDnsEl = document.getElementById('static-dns');
@@ -292,6 +323,7 @@
             function applyDeviceInfo(d) {
                 if (!d) return;
                 if (d.hostname) hostname = d.hostname;
+                if (d.ethernetAvailable) ethAdvancedEl.style.display = '';
                 if (d.productName) {
                     document.getElementById('productSubheader').textContent = d.productName;
                     document.getElementById('d-model').textContent = 'EnergyMe - ' + d.productName;
@@ -556,6 +588,21 @@
                     payload.dns1 = staticDnsEl.value.trim();
                 }
 
+                var useEthStatic = ethAdvancedEl.open && ethAdvancedEl.style.display !== 'none';
+                if (useEthStatic) {
+                    var ethIp = ethIpEl.value.trim();
+                    var ethSubnet = ethSubnetEl.value.trim();
+                    var ethGateway = ethGatewayEl.value.trim();
+                    if (!ethIp || !ethSubnet || !ethGateway) {
+                        setStatus('Enter IP address, subnet mask and gateway for the Ethernet static IP.', 'error');
+                        return;
+                    }
+                    payload.ethernet = {
+                        useStaticIp: true, ip: ethIp, subnet: ethSubnet, gateway: ethGateway,
+                        dns1: ethDnsEl.value.trim()
+                    };
+                }
+
                 submitEl.disabled = true;
                 submitEl.innerHTML = '<span class="spinner"></span> Sending';
                 if (scanPoll) { clearInterval(scanPoll); scanPoll = null; }
@@ -574,6 +621,13 @@
                         }
                         document.getElementById('work-ssid').textContent = ssid;
                         show('working');
+                        if (useEthStatic) {
+                            // Ethernet addressing needs a restart, which drops this setup
+                            // network, so there is no outcome to poll for.
+                            document.getElementById('work-note').textContent =
+                                'The meter is restarting to apply the Ethernet address. This setup network will disappear for a moment.';
+                            return;
+                        }
                         var startedAt = Date.now();
                         if (connectPoll) clearInterval(connectPoll);
                         connectPoll = setInterval(function () { pollOutcome(startedAt); }, 2000);
