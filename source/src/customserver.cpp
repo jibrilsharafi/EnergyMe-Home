@@ -591,6 +591,68 @@ namespace CustomServer
         return false;
     }
 
+    // Reads the setup page's static-IP fields (ip, gateway, subnet, dns1, dns2) from
+    // `source` into `setup` and applies the setup defaults. Shared by the WiFi block and
+    // the Ethernet block of the credentials request so both obey the same field rules.
+    // The address rules themselves stay in the configuration modules.
+    static bool _parseStaticIpSetup(JsonVariantConst source, WifiProvisioning::StaticIpSetup &setup)
+    {
+        WifiProvisioning::initStaticIpSetup(setup);
+        setup.enabled = true;
+
+        struct StaticIpField {
+            const char *name;
+            char *destination;
+            size_t destinationSize;
+            bool required;
+        };
+        const StaticIpField fields[] = {
+            {"ip", setup.ip, sizeof(setup.ip), true},
+            {"gateway", setup.gateway, sizeof(setup.gateway), true},
+            {"subnet", setup.subnet, sizeof(setup.subnet), false},
+            {"dns1", setup.dns1, sizeof(setup.dns1), false},
+            {"dns2", setup.dns2, sizeof(setup.dns2), false},
+        };
+
+        // Validate types and lengths before copying: a 16-byte destination
+        // would otherwise silently truncate an overlong value into a valid
+        // address. Missing optional fields keep the setup defaults.
+        for (const StaticIpField &field : fields)
+        {
+            JsonVariantConst value = source[field.name];
+            if (value.isNull())
+            {
+                if (field.required)
+                {
+                    LOG_WARNING("Missing static IP field: %s", field.name);
+                    return false;
+                }
+                continue;
+            }
+            if (!value.is<const char*>())
+            {
+                LOG_WARNING("Static IP field is not a string: %s", field.name);
+                return false;
+            }
+
+            const char *text = value.as<const char*>();
+            JsonString jsonText = value.as<JsonString>();
+            // The JsonString length is authoritative: `strlen` would stop at an
+            // embedded NUL and could turn a malformed value into a valid address.
+            if (jsonText.size() >= field.destinationSize ||
+                jsonText.size() != strlen(text) ||
+                (field.required && text[0] == '\0'))
+            {
+                LOG_WARNING("Invalid static IP field length: %s", field.name);
+                return false;
+            }
+            snprintf(field.destination, field.destinationSize, "%s", text);
+        }
+
+        WifiProvisioning::normalizeStaticIpSetup(setup);
+        return true;
+    }
+
     // Helper function to validate HTTP method
     // We cannot do setMethod since it makes all PUT requests fail (404) for some weird reason
     // It is not too bad anyway since like this we have full control over the response
@@ -2485,6 +2547,7 @@ namespace CustomServer
             doc["productName"] = PRODUCT_NAME;
             doc["firmwareVersion"] = FIRMWARE_BUILD_VERSION;
             doc["uptime"] = millis64();
+            doc["ethernetAvailable"] = globalHwProfile->hasEthernet;
 
             // The credentials POST answers as soon as the request is queued, so its 200 says
             // nothing about whether the driver accepted the write. This is where the client
@@ -2587,62 +2650,11 @@ namespace CustomServer
                 if (useStaticIp)
                 {
                     WifiProvisioning::StaticIpSetup staticSetup;
-                    WifiProvisioning::initStaticIpSetup(staticSetup);
-                    staticSetup.enabled = true;
-
-                    struct StaticIpField {
-                        const char *name;
-                        char *destination;
-                        size_t destinationSize;
-                        bool required;
-                    };
-                    const StaticIpField fields[] = {
-                        {"ip", staticSetup.ip, sizeof(staticSetup.ip), true},
-                        {"gateway", staticSetup.gateway, sizeof(staticSetup.gateway), true},
-                        {"subnet", staticSetup.subnet, sizeof(staticSetup.subnet), false},
-                        {"dns1", staticSetup.dns1, sizeof(staticSetup.dns1), false},
-                        {"dns2", staticSetup.dns2, sizeof(staticSetup.dns2), false},
-                    };
-
-                    // Validate types and lengths before copying: a 16-byte destination
-                    // would otherwise silently truncate an overlong value into a valid
-                    // address. Missing optional fields keep the setup defaults.
-                    for (const StaticIpField &field : fields)
+                    if (!_parseStaticIpSetup(doc, staticSetup))
                     {
-                        JsonVariant value = doc[field.name];
-                        if (value.isNull())
-                        {
-                            if (field.required)
-                            {
-                                LOG_WARNING("Missing static IP field: %s", field.name);
-                                _sendErrorResponse(request, HTTP_CODE_BAD_REQUEST, "Invalid static IP configuration");
-                                return;
-                            }
-                            continue;
-                        }
-                        if (!value.is<const char*>())
-                        {
-                            LOG_WARNING("Static IP field is not a string: %s", field.name);
-                            _sendErrorResponse(request, HTTP_CODE_BAD_REQUEST, "Invalid static IP configuration");
-                            return;
-                        }
-
-                        const char *text = value.as<const char*>();
-                        JsonString jsonText = value.as<JsonString>();
-                        // The JsonString length is authoritative: `strlen` would stop at an
-                        // embedded NUL and could turn a malformed value into a valid address.
-                        if (jsonText.size() >= field.destinationSize ||
-                            jsonText.size() != strlen(text) ||
-                            (field.required && text[0] == '\0'))
-                        {
-                            LOG_WARNING("Invalid static IP field length: %s", field.name);
-                            _sendErrorResponse(request, HTTP_CODE_BAD_REQUEST, "Invalid static IP configuration");
-                            return;
-                        }
-                        snprintf(field.destination, field.destinationSize, "%s", text);
+                        _sendErrorResponse(request, HTTP_CODE_BAD_REQUEST, "Invalid static IP configuration");
+                        return;
                     }
-
-                    WifiProvisioning::normalizeStaticIpSetup(staticSetup);
 
                     // Reuse the Configuration page's JSON validation rather than a
                     // second copy of its rules. Full mode: every field is supplied here.
@@ -2663,8 +2675,86 @@ namespace CustomServer
                     }
                 }
 
-                if (CustomWifi::setCredentials(ssid, password, useStaticIp ? &networkConfig : nullptr)) _sendSuccessResponse(request, "WiFi credentials saved. Connecting to the new network without restarting - poll /api/v1/network/wifi/status for the result.");
-                else _sendErrorResponse(request, HTTP_CODE_INTERNAL_SERVER_ERROR, "Failed to save credentials for the specified network. Please verify them and try again.");
+                // Optional Ethernet static-IP block (Home Pro). Same carve-out and gating as
+                // the WiFi block above: this handler is the only thing opened. The address
+                // rules are the Ethernet configuration module's, not a second copy.
+                JsonVariant ethernetValue = doc["ethernet"];
+                const WifiProvisioning::EthernetSetupDecision ethernetDecision =
+                    WifiProvisioning::decideEthernetSetup(!ethernetValue.isNull(), globalHwProfile->hasEthernet);
+                if (ethernetDecision == WifiProvisioning::EthernetSetupDecision::REJECT_NO_ETHERNET)
+                {
+                    _sendErrorResponse(request, HTTP_CODE_BAD_REQUEST, "Ethernet is not available on this product");
+                    return;
+                }
+                const bool setEthernet = ethernetDecision == WifiProvisioning::EthernetSetupDecision::ACCEPT;
+                JsonDocument ethernetDoc(&allocator);
+                if (setEthernet)
+                {
+                    JsonVariant ethernetUseStatic = ethernetValue["useStaticIp"];
+                    if (!ethernetValue.is<JsonObject>() || !ethernetUseStatic.is<bool>())
+                    {
+                        _sendErrorResponse(request, HTTP_CODE_BAD_REQUEST, "Invalid 'ethernet' field");
+                        return;
+                    }
+
+                    if (ethernetUseStatic.as<bool>())
+                    {
+                        WifiProvisioning::StaticIpSetup ethernetSetup;
+                        if (!_parseStaticIpSetup(ethernetValue, ethernetSetup))
+                        {
+                            _sendErrorResponse(request, HTTP_CODE_BAD_REQUEST, "Invalid Ethernet static IP configuration");
+                            return;
+                        }
+                        ethernetDoc["useStaticIp"] = true;
+                        ethernetDoc["ip"] = ethernetSetup.ip;
+                        ethernetDoc["gateway"] = ethernetSetup.gateway;
+                        ethernetDoc["subnet"] = ethernetSetup.subnet;
+                        ethernetDoc["dns1"] = ethernetSetup.dns1;
+                        ethernetDoc["dns2"] = ethernetSetup.dns2;
+                    }
+                    else
+                    {
+                        // Explicit DHCP: clears a static address stored earlier.
+                        ethernetDoc["useStaticIp"] = false;
+                        ethernetDoc["ip"] = "";
+                        ethernetDoc["gateway"] = "";
+                        ethernetDoc["subnet"] = "";
+                        ethernetDoc["dns1"] = "";
+                        ethernetDoc["dns2"] = "";
+                    }
+
+                    // Dry run, so a bad Ethernet block is refused before the WiFi
+                    // credentials are queued.
+                    EthConfiguration ethernetCheck;
+                    if (!CustomEth::getConfiguration(ethernetCheck) ||
+                        !CustomEth::configurationFromJson(ethernetDoc, ethernetCheck, false))
+                    {
+                        _sendErrorResponse(request, HTTP_CODE_BAD_REQUEST, "Invalid Ethernet static IP configuration");
+                        return;
+                    }
+                }
+
+                // Ethernet first: its addressing is applied at boot, and the WiFi task restarts the
+                // device itself once it has stored the credentials, so the restart cannot
+                // overtake either write.
+                if (setEthernet && !CustomEth::setConfigurationFromJson(ethernetDoc, false))
+                {
+                    _sendErrorResponse(request, HTTP_CODE_INTERNAL_SERVER_ERROR, "The Ethernet settings could not be saved. Please try again.");
+                    return;
+                }
+
+                if (!CustomWifi::setCredentials(ssid, password, useStaticIp ? &networkConfig : nullptr,
+                                                setEthernet ? "Restart to apply Ethernet configuration from setup" : nullptr))
+                {
+                    _sendErrorResponse(request, HTTP_CODE_INTERNAL_SERVER_ERROR, setEthernet
+                        ? "The Ethernet settings were saved but the WiFi credentials were not. Please submit again."
+                        : "Failed to save credentials for the specified network. Please verify them and try again.");
+                    return;
+                }
+
+                _sendSuccessResponse(request, setEthernet
+                    ? "WiFi credentials and Ethernet settings saved. The device will restart to apply the Ethernet settings."
+                    : "WiFi credentials saved. Connecting to the new network without restarting - poll /api/v1/network/wifi/status for the result.");
             };
 
         // Open twin first, so it wins by insertion order when the filter passes.

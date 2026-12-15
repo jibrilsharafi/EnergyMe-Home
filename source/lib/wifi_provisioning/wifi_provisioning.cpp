@@ -411,4 +411,9 @@ bool isUsableStaticAddressing(uint32_t address, uint32_t gateway, uint32_t netma
     return true;
 }
 
+EthernetSetupDecision decideEthernetSetup(bool requested, bool productHasEthernet) {
+    if (!requested) return EthernetSetupDecision::NOT_REQUESTED;
+    return productHasEthernet ? EthernetSetupDecision::ACCEPT : EthernetSetupDecision::REJECT_NO_ETHERNET;
+}
+
 }  // namespace WifiProvisioning
