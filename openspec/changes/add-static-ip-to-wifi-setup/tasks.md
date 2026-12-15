@@ -21,4 +21,5 @@
 - [x] 3.2 `uv run --locked pytest utils/tests`
 - [x] 3.3 `pio run` for `esp32s3-dev`, `esp32s3-prod`, `esp32s3-dev-pro`, `esp32s3-prod-pro`
 - [x] 3.4 Code-review and simplification agents on the branch diff; findings triaged
-- [ ] 3.5 Dev-device e2e: static IP provisioning, Ethernet static IP on the Home Pro, Ethernet block refused on the Home, wrong-subnet fallback to DHCP, DHCP path unchanged (exact steps in the PR)
+- [x] 3.5 Dev-device e2e on the Home Pro (Ethernet, 2.9.1 dev build) and Home through the authenticated twin of the endpoint: 13 invalid `ethernet` blocks return 400 with nothing saved and no restart; a static block is stored and applied after one restart with the WiFi credentials already persisted; an explicit DHCP block clears it; a request without the block does not restart; the Home refuses the block with 400
+- [ ] 3.6 Dev-device e2e through the real setup AP on an unprovisioned device: the Ethernet section of the page, WiFi static IP, wrong-subnet fallback to DHCP, DHCP path unchanged (exact steps in #315)
