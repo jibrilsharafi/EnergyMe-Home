@@ -61,12 +61,16 @@ The metering chain monitors single-phase and (as derived single-phase per leg) t
 | System | Voltage | Notes |
 | --- | --- | --- |
 | Single phase | 230 V (L + N) | Europe, Asia, Africa, Oceania |
+| Single phase | 230 V (L1 + L2, no N) | Two lines at 230 V, IT grids |
 | Split phase | 120 / 240 V (L1 + L2 + N) | North America residential |
 | Split phase | 120 / 240 V (L1 + L2, no N) | Older electrical systems |
 | Three phase | 400 / 230 V (3L + N) | Commercial, derived voltages |
 | Three phase | 208 / 120 V (3L + N) | North America commercial, derived voltages |
+| Three phase | 230 V line to line (3L, no N) | Old Italian buildings, IT grids; firmware 2.9.1 or later |
 
 Three-phase systems are monitored per leg, each on its own channel, against the single measured voltage: off-phase channels are rotated by ±120° assuming a balanced supply. The board is a single-phase metering platform, not a true polyphase meter.
+
+The power supply and the voltage transformer are galvanically isolated and only need 90 to 265 V RMS between the L and N terminals, so without a neutral the two terminals simply go on two lines. On a three-phase supply without neutral the voltage is line to line and the firmware corrects the line CTs (`noNeutral` setting); 3 × 400 V without neutral and two-CT (Aron) metering are not supported.
 
 ---
 
