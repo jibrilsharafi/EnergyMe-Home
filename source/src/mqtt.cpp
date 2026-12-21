@@ -1146,6 +1146,7 @@ namespace Mqtt
             if (linkUp) {
                 if (_clientMqtt.connected()) {
                     connectedNow = true;
+                    _lastConnectedState = true; // before the pass: a long first pass after a reconnect is not an outage
                     _handleConnectedState();
                 } else {
                     _handleConnecting();
@@ -3500,9 +3501,16 @@ namespace Mqtt
     {
         if (!_initializeLogQueue()) return;
 
+        // Time-budgeted per pass: after an outage the backlog is drained over several loops instead of
+        // blocking the task in one long burst of TLS writes, so the other publishes get their turn.
+        // The last pass before a restart has no budget: the newest lines (the restart reason) are at the tail.
+        const uint64_t startMs = millis64();
         LogEntry entry;
         uint32_t loops = 0;
-        while (xQueueReceive(_logQueue, &entry, 0) == pdTRUE && loops < MAX_LOOP_ITERATIONS) { // Time to wait should be 0 so we don't block the publisher
+        while (loops < MAX_LOOP_ITERATIONS &&
+               (_lastLoopToPublishData || millis64() - startMs < MQTT_LOG_DRAIN_BUDGET_MS) &&
+               xQueueReceive(_logQueue, &entry, 0) == pdTRUE) { // Time to wait should be 0 so we don't block the publisher
+            loops++;
             if (CustomNet::isFullyConnected() && _clientMqtt.connected()) {
                 _publishLog(entry);
             } else {

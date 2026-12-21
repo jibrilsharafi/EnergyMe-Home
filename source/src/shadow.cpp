@@ -55,6 +55,8 @@ struct ShadowEntry {
     volatile bool reportPending;
     char*         pendingDelta;
     char*         lastReported;
+    uint64_t      reportRetryAtMs; // MQTT-task-only: a failed report is retried from here, not every loop
+    bool          reportFailing;   // MQTT-task-only: WARNING once per failure streak
 };
 
 static ShadowEntry _shadows[SHADOW_MAX_COUNT];
@@ -206,6 +208,7 @@ void onMqttConnected() {
         }
         // Publish-reported-first on every (re)connect. A still-pending cloud
         // desired survives (we send no desired here) -> AWS re-sends the delta.
+        _shadows[i].reportRetryAtMs = 0;
         _shadows[i].reportPending = true;
     }
     LOG_DEBUG("Shadow subscriptions set; initial reports queued for %u shadow(s)", _count);
@@ -285,27 +288,33 @@ static bool _sessionLostThisPass = false; // MQTT-task-only
 // Publish an already-built reported doc and refresh the drift baseline from it.
 // Split out of _publishReported so the drift check can hand over the doc it just
 // built to detect the change, instead of rebuilding the full report a second time.
-static void _publishReportedDoc(uint8_t idx, JsonDocument& doc) {
+static bool _publishReportedDoc(uint8_t idx, JsonDocument& doc) {
     char topic[MQTT_TOPIC_BUFFER_SIZE];
     _topicUpdate(_shadows[idx].desc.name, topic, sizeof(topic));
     if (!Mqtt::publishReservedThings(doc, topic)) {
         if (Mqtt::notePublishFailure("reported shadow state")) {
-            _sessionLostThisPass = true;
+            _sessionLostThisPass = true; // the reconnect re-queues every report, not a failure streak
             LOG_DEBUG("Failed to publish reported state for shadow '%s'", _shadows[idx].desc.name);
+        } else if (!_shadows[idx].reportFailing) {
+            _shadows[idx].reportFailing = true;
+            LOG_WARNING("Failed to publish reported state for shadow '%s', retrying", _shadows[idx].desc.name);
         } else {
-            LOG_WARNING("Failed to publish reported state for shadow '%s'", _shadows[idx].desc.name);
+            LOG_DEBUG("Failed to publish reported state for shadow '%s'", _shadows[idx].desc.name);
         }
-        return;
+        return false;
     }
-    LOG_DEBUG("Published reported state for shadow '%s'", _shadows[idx].desc.name);
+    if (_shadows[idx].reportFailing) LOG_INFO("Reported state for shadow '%s' published after earlier failures", _shadows[idx].desc.name);
+    else LOG_DEBUG("Published reported state for shadow '%s'", _shadows[idx].desc.name);
+    _shadows[idx].reportFailing = false;
     _storeBaseline(idx, doc["state"]["reported"].as<JsonObjectConst>());
+    return true;
 }
 
-static void _publishReported(uint8_t idx) {
+static bool _publishReported(uint8_t idx) {
     SpiRamAllocator allocator;
     JsonDocument doc(&allocator);
     _shadows[idx].desc.report(doc); // fills doc["state"]["reported"]
-    _publishReportedDoc(idx, doc);
+    return _publishReportedDoc(idx, doc);
 }
 
 static void _addClientToken(JsonDocument& doc) {
@@ -417,14 +426,20 @@ void checkPublish() {
             releaseMutex(&_mutex);
         }
         // reportPending is a benign volatile flag; read+clear without the mutex.
-        report = _shadows[i].reportPending;
+        // A report that failed earlier keeps its flag and waits for reportRetryAtMs.
+        report = _shadows[i].reportPending && millis64() >= _shadows[i].reportRetryAtMs;
         if (report) _shadows[i].reportPending = false;
 
         if (delta != nullptr) {
             _applyDelta(i, delta);
             free(delta);
         }
-        if (report) _publishReported(i);
+        // Restore the flag on failure: read-only shadows (info, issues, wifi) have no drift
+        // check, so a dropped report would otherwise stay stale until the next reconnect.
+        if (report && !_publishReported(i)) {
+            _shadows[i].reportPending = true;
+            _shadows[i].reportRetryAtMs = millis64() + SHADOW_DRIFT_CHECK_INTERVAL_MS;
+        }
     }
     if (_sessionLostThisPass) return;
 
