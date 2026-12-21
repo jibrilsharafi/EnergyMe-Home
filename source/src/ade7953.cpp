@@ -106,7 +106,8 @@ namespace Ade7953
     static portMUX_TYPE _failureDiagMux = portMUX_INITIALIZER_UNLOCKED;
     static uint32_t _failureCauseCount[static_cast<uint8_t>(FailureCause::COUNT)] = {};
     static uint32_t _failureChannelCount[MAX_CHANNEL_COUNT] = {};
-    static bool _witnessWarned[MAX_CHANNEL_COUNT] = {}; // First witness discard per channel per window is logged at WARNING
+    static uint64_t _witnessLastWarnMs[MAX_CHANNEL_COUNT] = {}; // 0 = never warned
+    static constexpr uint64_t WITNESS_WARN_INTERVAL_MS = 3600000ULL; // own clock: the 60 s failure window would re-arm it every minute
 
     // Critical failure tracking (for missed interrupts)
     static uint32_t _criticalFailureCount = 0;
@@ -4303,7 +4304,6 @@ namespace Ade7953
         float currentRms = float(_readCurrentRms(ade7953Channel)) * channelData.ctSpecification.aLsb;
         float apparentPowerFromRms = voltage * currentRms;
         if (MeterLogic::apparentWitnessDiverges(apparentPower, apparentPowerFromRms, APPARENT_WITNESS_MAX_DIVERGENCE, minCurrentValidation * voltage)) {
-            // First discard per channel per failure window is a WARNING with full context, the rest stay DEBUG
             if (_claimWitnessWarning(channelIndex)) {
                 LOG_WARNING(
                     "%s (%d): RMS witness discard - %.1fV, S_energy %.1fVA vs S_rms %.1fVA (Irms %.3fA, >%.0f%% divergence), %llu ms since previous read",
@@ -5013,18 +5013,19 @@ namespace Ade7953
         portENTER_CRITICAL(&_failureDiagMux);
         memset(_failureCauseCount, 0, sizeof(_failureCauseCount));
         memset(_failureChannelCount, 0, sizeof(_failureChannelCount));
-        memset(_witnessWarned, 0, sizeof(_witnessWarned));
         portEXIT_CRITICAL(&_failureDiagMux);
     }
 
-    // True only for the first witness discard of a channel in the current failure window
+    // True at most once per channel per WITNESS_WARN_INTERVAL_MS
     bool _claimWitnessWarning(uint8_t channelIndex) {
         if (channelIndex >= MAX_CHANNEL_COUNT) return false;
+        const uint64_t nowMs = millis64();
         portENTER_CRITICAL(&_failureDiagMux);
-        const bool first = !_witnessWarned[channelIndex];
-        _witnessWarned[channelIndex] = true;
+        const uint64_t last = _witnessLastWarnMs[channelIndex];
+        const bool claim = last == 0 || nowMs - last >= WITNESS_WARN_INTERVAL_MS;
+        if (claim) _witnessLastWarnMs[channelIndex] = nowMs;
         portEXIT_CRITICAL(&_failureDiagMux);
-        return first;
+        return claim;
     }
 
     void _recordFailure(FailureCause cause, uint8_t channelIndex) {
