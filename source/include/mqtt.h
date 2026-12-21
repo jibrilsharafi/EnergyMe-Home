@@ -133,7 +133,7 @@
 #define MQTT_OVERRIDE_KEEPALIVE 30 // 30 is the minimum value supported by AWS IoT Core (in seconds)
 
 #define MQTT_LOOP_INTERVAL 100 // Interval between two MQTT loop checks
-#define MQTT_LOG_DRAIN_MAX_PER_LOOP 20 // Log entries published per loop pass (200/s at MQTT_LOOP_INTERVAL)
+#define MQTT_LOG_DRAIN_BUDGET_MS 200 // Time per loop pass spent draining the cloud log queue
 #define MQTT_LOOP_INTERVAL_TUNNEL 10 // While a LAN tunnel session is open
 
 // Notification bit alongside TASK_NOTIFY_SHUTDOWN_BIT (constants.h) that wakes
