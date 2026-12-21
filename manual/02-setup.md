@@ -89,7 +89,7 @@ Now you map each physical CT to a meaningful name and role in the UI.
 On a new device (firmware 2.9.0 or later), the first page after the password is a **guided setup** in four steps:
 
 1. **Cloud.** Keep cloud services on (automatic updates, remote access, the EnergyMe Portal) or run local only. The device does not connect to the cloud until you finish the setup.
-2. **Supply.** Single-phase, three-phase or North American split-phase. On a three-phase supply, also pick the phase the device's own L wire is connected to ([§3.2](01-installation.md#32-connect-the-power-supply-l-and-n)).
+2. **Supply.** Single-phase, three-phase or North American split-phase. On a three-phase supply, also pick the phase the device's own L wire is connected to ([§3.2](01-installation.md#32-connect-the-power-supply-l-and-n)); on a three-phase supply with no neutral (3×230 V), switch on **No neutral (3×230 V)** and pick the two lines the brown and blue wires are on ([Appendix B.6](appendices.md#b6-supply-without-neutral)). A single-phase supply of two lines at 230 V is set up as plain single-phase.
 3. **Circuits.** One entry per circuit: name, role, CT size, and for a three-phase load its three CTs and their phases. The page fills in the channels, labels and groups for you.
 4. **Phase check.** On a three-phase supply, switch the circuits on and the device checks that every CT is on the right phase and the right way round, in a few minutes. See **[Appendix B.5](appendices.md#b5-phase-check)**.
 
