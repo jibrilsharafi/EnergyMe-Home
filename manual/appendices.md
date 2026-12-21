@@ -92,7 +92,8 @@ Standard residential service in North America is a **split-phase** system: a cen
 
 *EnergyMe Home* measures the voltage **line-to-neutral** (≈120 V), so a CT on a 240 V circuit would by default underestimate the power by a factor of two. The firmware handles this for you: select **`240V (Split Phase)`** in the `Phase` field of the channel and a **×2 voltage multiplier** is applied automatically.
 
-> **⚠ WARNING: The device's own L and N power supply must always be wired line-to-neutral (≈120 V).**  
+> **⚠ WARNING: With a neutral, the device's own L and N power supply must always be wired line-to-neutral (≈120 V).**  
+> If the panel has no neutral, the device goes across the two lines instead and every channel is set to `1` (see [B.6](#b6-supply-without-neutral)).
 >
 > The `240V (Split Phase)` setting in the `Phase` field **only changes how the current measurement of that one channel's CT is interpreted**. It does **not** change how the device itself is powered or how voltage is measured internally.
 >
@@ -201,6 +202,28 @@ The check runs only while the guided setup is open and stops when you press **Fi
 
 > **ⓘ NOTE: Phases are relative to the device's own phase**  
 > With a single voltage input, the device can only tell how the CTs are arranged relative to the phase it is powered from, not which panel busbar is "L1". If all three phases of a line are rotated by the same step, the readings are identical; that is why the supply phase step in the setup matters ([B.1](#b1-three-phase-main-supply)).
+
+### B.6 Supply without neutral
+
+Some buildings have no neutral conductor: old Italian installations and IT grids (Norway, Belgium, Iceland) distribute 230 V between two or three lines. The device does not need a neutral. Its power supply and voltage input are isolated and only need 90 to 265 V between the brown and the blue wire, so on a supply without neutral the two wires simply go on two lines.
+
+#### Two lines (single phase, or split phase without neutral)
+
+1. Connect the **brown wire** to one line and the **blue wire** to the other, both on the output side of a breaker ([§3.2](01-installation.md#32-connect-the-power-supply-l-and-n)).
+2. Clamp each CT around **either one** of the two conductors of the circuit, never both together. Every load sits between the two lines, so one clamp on the main line measures the whole supply.
+3. In the [guided setup](02-setup.md#guided-setup-recommended) choose single phase, and keep every channel on `Phase` `1`.
+
+The device measures the voltage between the two lines (about 230 V, or 240 V). **Never use `240V (Split Phase)` here:** that setting doubles the measured voltage and would double the power.
+
+#### Three-phase 3×230 V without neutral
+
+1. Connect the **brown wire** to one line (the voltage line) and the **blue wire** to the next one (L1-L2, L2-L3 or L3-L1).
+2. Put one CT on each of the three lines of the main supply. A three-phase load takes three CTs, one on each line. A load between two lines takes one CT on either of its conductors.
+3. In the guided setup choose three-phase, switch on **No neutral (3×230 V)** and pick the pair of lines the device is on. By hand, use the same switch next to the supply phase on the **Channels** page (or `noNeutral` in `PUT /api/v1/ade7953/voltage-phase`). The channel `Phase` then offers the lines `1`, `2`, `3` for a CT on one line of a three-wire circuit, and the pairs `1-2`, `2-3`, `3-1` for a load between two lines.
+
+Without the switch, a CT on one line of the supply reads about √3 too much power and 30° off. Requires firmware 2.9.1 or later.
+
+> **⚠ Not supported:** 3×400 V without neutral (the device takes 230 V only), two-CT (Aron) metering, unbalanced line voltages (one voltage input assumes balanced lines), and `240V (Split Phase)` channels together with **No neutral (3×230 V)**.
 
 ---
 
