@@ -203,7 +203,7 @@ namespace CustomServer
 
         server.begin();
 
-        LOG_INFO("Web server started on port %d", WEBSERVER_PORT);
+        LOG_DEBUG("Web server started on port %d", WEBSERVER_PORT);
 
         // Start health check task to ensure the web server is responsive, and if it is not, restart the ESP32
         _startHealthCheckTask();
@@ -798,7 +798,8 @@ namespace CustomServer
             else
             {
                 _consecutiveFailures++;
-                LOG_WARNING("Health check failed (attempt %d/%d)", _consecutiveFailures, HEALTH_CHECK_MAX_FAILURES);
+                if (_consecutiveFailures == 1) LOG_WARNING("Health check failed (attempt %d/%d)", _consecutiveFailures, HEALTH_CHECK_MAX_FAILURES);
+                else LOG_DEBUG("Health check failed (attempt %d/%d)", _consecutiveFailures, HEALTH_CHECK_MAX_FAILURES);
 
                 if (_consecutiveFailures >= HEALTH_CHECK_MAX_FAILURES)
                 {

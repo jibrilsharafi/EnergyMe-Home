@@ -566,7 +566,7 @@ namespace GatewayExec
             _grantCount = 0;
         }
         free(blob);
-        if (_grantCount > 0) LOG_INFO("Gateway write grants loaded: %u entries", (unsigned)_grantCount);
+        if (_grantCount > 0) LOG_DEBUG("Gateway write grants loaded: %u entries", (unsigned)_grantCount);
         return true;
     }
 

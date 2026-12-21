@@ -294,8 +294,8 @@ void setup()
   logHeapLedger("network wait + custom logging");
 
   LOG_DEBUG("Syncing time...");
-  if (CustomTime::begin()) LOG_INFO("Initial time sync successful");
-  else LOG_ERROR("Initial time sync failed! Will retry later.");
+  if (CustomTime::begin()) LOG_DEBUG("Initial time sync successful");
+  else LOG_WARNING("Initial time sync failed! Will retry later.");
   logHeapLedger("time");
 
   // Before the web server: the /api/v1/system/issues endpoint reads the registry
@@ -372,7 +372,14 @@ void setup()
   
   printStatistics();
   printDeviceStatusDynamic();
-  LOG_INFO("Setup done! Let's get this energetic party started!");
+  LOG_INFO(
+    "Setup done in %lu ms | reset reason %s | crashes %lu (consec %lu) resets %lu (consec %lu) | heap free %lu KB min %lu KB | PSRAM free %lu KB",
+    (unsigned long)millis(),
+    getResetReasonString(esp_reset_reason()),
+    (unsigned long)CrashMonitor::getCrashCount(), (unsigned long)CrashMonitor::getConsecutiveCrashCount(),
+    (unsigned long)CrashMonitor::getResetCount(), (unsigned long)CrashMonitor::getConsecutiveResetCount(),
+    (unsigned long)(ESP.getFreeHeap() / 1024), (unsigned long)(ESP.getMinFreeHeap() / 1024),
+    (unsigned long)(ESP.getFreePsram() / 1024));
 
   // Since in the loop there is nothing we care about, let's just kill the main task to gain some heap
   delay(1000);

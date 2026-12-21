@@ -1550,7 +1550,7 @@ namespace Gateway
             _taskHandle = nullptr;
             return;
         }
-        LOG_INFO("Gateway ready (%s)", _enabled ? "enabled" : "disabled");
+        LOG_DEBUG("Gateway ready (%s)", _enabled ? "enabled" : "disabled");
     }
 
     // Only called on the restart path. A request in flight can outlive the stop

@@ -142,7 +142,7 @@ namespace Secrets
         free(blob);
         size_t count = 0;
         for (bool used : _used) count += used ? 1 : 0;
-        LOG_INFO("Secret store ready: %u of %u slots used", (unsigned)count, (unsigned)SLOT_COUNT);
+        LOG_DEBUG("Secret store ready: %u of %u slots used", (unsigned)count, (unsigned)SLOT_COUNT);
     }
 
     const char* kid() { return _kid; }

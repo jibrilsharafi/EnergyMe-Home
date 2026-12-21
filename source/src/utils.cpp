@@ -2006,7 +2006,7 @@ bool consolidateDailyFilesToMonthly(const char* yearMonth, const char* excludeDa
     // Cleanup
     for (auto f : dailyFiles) free(f);
     
-    LOG_INFO("Consolidated %d daily files for %s into %zu bytes (%lu deleted)", 
+    LOG_DEBUG("Consolidated %d daily files for %s into %zu bytes (%lu deleted)", 
              processedFiles.size(), yearMonth, finalSize, deletedCount);
     
     return true;
