@@ -293,14 +293,14 @@ static bool _publishReportedDoc(uint8_t idx, JsonDocument& doc) {
     _topicUpdate(_shadows[idx].desc.name, topic, sizeof(topic));
     if (!Mqtt::publishReservedThings(doc, topic)) {
         if (Mqtt::notePublishFailure("reported shadow state")) {
-            _sessionLostThisPass = true;
+            _sessionLostThisPass = true; // the reconnect re-queues every report, not a failure streak
             LOG_DEBUG("Failed to publish reported state for shadow '%s'", _shadows[idx].desc.name);
         } else if (!_shadows[idx].reportFailing) {
+            _shadows[idx].reportFailing = true;
             LOG_WARNING("Failed to publish reported state for shadow '%s', retrying", _shadows[idx].desc.name);
         } else {
             LOG_DEBUG("Failed to publish reported state for shadow '%s'", _shadows[idx].desc.name);
         }
-        _shadows[idx].reportFailing = true;
         return false;
     }
     if (_shadows[idx].reportFailing) LOG_INFO("Reported state for shadow '%s' published after earlier failures", _shadows[idx].desc.name);
