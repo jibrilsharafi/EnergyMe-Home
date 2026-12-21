@@ -29,10 +29,12 @@ EnergyMe-Home is compatible with various electrical systems worldwide:
 | System Type | Voltage | Configuration | Supported |
 |-------------|---------|---------------|-----------|
 | **Single Phase** | 230V | L + N | ✅ Europe, Asia, Africa, Oceania |
+| **Single Phase** | 230V | L1 + L2 (no N) | ✅ Two lines at 230 V, IT grids (Iceland, Norway) |
 | **Split Phase** | 120V/240V | L1 + L2 + N | ✅ North America residential |
 | **Split Phase** | 120V/240V | L1 + L2 (no N) | ✅ Old electrical systems |
 | **Three Phase** | 400V/230V | 3L + N | ❕ Europe commercial/industrial (derived voltages) |
 | **Three Phase** | 208V/120V | 3L + N | ❕ North America commercial (derived voltages) |
+| **Three Phase** | 230V (line to line) | 3L (no N) | ❕ Old Italian buildings, IT grids in Norway and Belgium (firmware 2.9.1 or later) |
 
 **Current Transformers Supported:**
 
