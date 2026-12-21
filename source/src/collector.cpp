@@ -222,8 +222,22 @@ namespace Collector
         bool urgentSent;               // an err onset was reported at once at urgentAtS (uptime)
         uint64_t urgentAtS;
         JobSnapshot stats;
+        bool failLogged;               // a "failing" line was logged for the current failure streak
+        uint64_t failSinceS;           // uptime of the first failure of the logged streak
+        uint64_t nextFailLogS;         // uptime of the next "still failing" summary
+        uint32_t failLogIntervalS;
+        char failLogErr[CODE_MAX + 1]; // error text last logged
     };
     static JobState _states[JOBS_MAX] = {};
+
+    static constexpr uint32_t FAIL_LOG_FIRST_INTERVAL_S = 600;
+    static constexpr uint32_t FAIL_LOG_MAX_INTERVAL_S = 21600;
+
+    static void _formatDuration(uint64_t seconds, char* out, size_t size) {
+        if (seconds >= 3600) snprintf(out, size, "%lluh %llum", (unsigned long long)(seconds / 3600), (unsigned long long)((seconds % 3600) / 60));
+        else if (seconds >= 60) snprintf(out, size, "%llum", (unsigned long long)(seconds / 60));
+        else snprintf(out, size, "%llus", (unsigned long long)seconds);
+    }
 
     struct StagedPart {
         char* header;
@@ -409,7 +423,8 @@ namespace Collector
         if (_enabled) _allocateRing(); // at boot, before PSRAM fragments
         bucketInit(&_bucket, BUDGET_DEFAULT, millis64());
         _publishSnapshot();
-        LOG_INFO("Collector ready (%s)", _enabled ? "enabled" : "disabled");
+        if (_enabled) LOG_INFO("Collector ready (enabled)");
+        else LOG_DEBUG("Collector ready (disabled)");
     }
 
     bool isEnabled() { return _enabled; }
@@ -955,12 +970,35 @@ namespace Collector
             js.urgentAtS = upS;
         }
         _noteHealth(changed, urgent);
-        // A failing job runs again every interval: warn when its health changes, not on every run.
-        if (failed && changed) {
-            LOG_WARNING("Collector job %s run %u failed: %s", job.id, (unsigned)_run.seq, code ? code : "NO_DATA");
-        } else if (failed) {
-            LOG_DEBUG("Collector job %s run %u failed: %s", job.id, (unsigned)_run.seq, code ? code : "NO_DATA");
+        // A failing job runs again every interval: log state transitions and a bounded summary, per-run detail at DEBUG.
+        if (failed) {
+            const char* err = code ? code : "NO_DATA";
+            uint32_t streak = js.failures + 1; // _scheduleNext counts this run below
+            char since[32];
+            LOG_DEBUG("Collector job %s run %u failed: %s", job.id, (unsigned)_run.seq, err);
+            if (!js.failLogged) {
+                js.failLogged = true;
+                js.failSinceS = upS;
+                js.failLogIntervalS = FAIL_LOG_FIRST_INTERVAL_S;
+                js.nextFailLogS = upS + js.failLogIntervalS;
+                snprintf(js.failLogErr, sizeof(js.failLogErr), "%s", err);
+                LOG_WARNING("Collector job %s failing: %s", job.id, err);
+            } else if (strcmp(js.failLogErr, err) != 0) {
+                snprintf(js.failLogErr, sizeof(js.failLogErr), "%s", err);
+                LOG_WARNING("Collector job %s failing with a different error: %s", job.id, err);
+            } else if (upS >= js.nextFailLogS) {
+                _formatDuration(upS - js.failSinceS, since, sizeof(since));
+                LOG_WARNING("Collector job %s still failing: %s, %u consecutive failures since %s ago", job.id, err, (unsigned)streak, since);
+                js.failLogIntervalS = js.failLogIntervalS * 2 > FAIL_LOG_MAX_INTERVAL_S ? FAIL_LOG_MAX_INTERVAL_S : js.failLogIntervalS * 2;
+                js.nextFailLogS = upS + js.failLogIntervalS;
+            }
         } else {
+            if (js.failLogged) {
+                char since[32];
+                _formatDuration(upS - js.failSinceS, since, sizeof(since));
+                LOG_INFO("Collector job %s recovered after %u failures (%s)", job.id, (unsigned)js.failures, since);
+                js.failLogged = false;
+            }
             LOG_DEBUG("Collector job %s run %u ok, %u bytes", job.id, (unsigned)_run.seq, (unsigned)_run.bytes);
         }
         if (job.usesCursor) {
