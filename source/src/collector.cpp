@@ -14,6 +14,7 @@
 
 #include "constants.h"
 #include "customtime.h"
+#include "duration_format.h"
 #include "gateway.h"
 #include "gateway_executor.h"
 #include "globals.h"
@@ -222,22 +223,16 @@ namespace Collector
         bool urgentSent;               // an err onset was reported at once at urgentAtS (uptime)
         uint64_t urgentAtS;
         JobSnapshot stats;
-        bool failLogged;               // a "failing" line was logged for the current failure streak
+        bool failLogged;
         uint64_t failSinceS;           // uptime of the first failure of the logged streak
         uint64_t nextFailLogS;         // uptime of the next "still failing" summary
         uint32_t failLogIntervalS;
-        char failLogErr[CODE_MAX + 1]; // error text last logged
+        char failLogErr[CODE_MAX + 1];
     };
     static JobState _states[JOBS_MAX] = {};
 
     static constexpr uint32_t FAIL_LOG_FIRST_INTERVAL_S = 600;
     static constexpr uint32_t FAIL_LOG_MAX_INTERVAL_S = 21600;
-
-    static void _formatDuration(uint64_t seconds, char* out, size_t size) {
-        if (seconds >= 3600) snprintf(out, size, "%lluh %llum", (unsigned long long)(seconds / 3600), (unsigned long long)((seconds % 3600) / 60));
-        else if (seconds >= 60) snprintf(out, size, "%llum", (unsigned long long)(seconds / 60));
-        else snprintf(out, size, "%llus", (unsigned long long)seconds);
-    }
 
     struct StagedPart {
         char* header;
@@ -974,7 +969,7 @@ namespace Collector
         if (failed) {
             const char* err = code ? code : "NO_DATA";
             uint32_t streak = js.failures + 1; // _scheduleNext counts this run below
-            char since[32];
+            char since[DURATION_FORMAT_BUFFER_SIZE];
             LOG_DEBUG("Collector job %s run %u failed: %s", job.id, (unsigned)_run.seq, err);
             if (!js.failLogged) {
                 js.failLogged = true;
@@ -987,15 +982,15 @@ namespace Collector
                 snprintf(js.failLogErr, sizeof(js.failLogErr), "%s", err);
                 LOG_WARNING("Collector job %s failing with a different error: %s", job.id, err);
             } else if (upS >= js.nextFailLogS) {
-                _formatDuration(upS - js.failSinceS, since, sizeof(since));
+                DurationFormat::humanizeDuration((upS - js.failSinceS) * 1000, since, sizeof(since));
                 LOG_WARNING("Collector job %s still failing: %s, %u consecutive failures since %s ago", job.id, err, (unsigned)streak, since);
-                js.failLogIntervalS = js.failLogIntervalS * 2 > FAIL_LOG_MAX_INTERVAL_S ? FAIL_LOG_MAX_INTERVAL_S : js.failLogIntervalS * 2;
+                js.failLogIntervalS = std::min<uint32_t>(js.failLogIntervalS * 2, FAIL_LOG_MAX_INTERVAL_S);
                 js.nextFailLogS = upS + js.failLogIntervalS;
             }
         } else {
             if (js.failLogged) {
-                char since[32];
-                _formatDuration(upS - js.failSinceS, since, sizeof(since));
+                char since[DURATION_FORMAT_BUFFER_SIZE];
+                DurationFormat::humanizeDuration((upS - js.failSinceS) * 1000, since, sizeof(since));
                 LOG_INFO("Collector job %s recovered after %u failures (%s)", job.id, (unsigned)js.failures, since);
                 js.failLogged = false;
             }
