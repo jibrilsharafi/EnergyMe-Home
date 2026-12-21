@@ -86,7 +86,28 @@ namespace Ade7953
     // Failure tracking
     static uint32_t _failureCount = 0;
     static uint64_t _firstFailureTime = 0;
-    
+
+    // Why failures were recorded in the current window (diagnostics only, reset with _failureCount).
+    // Touched by the meter task and by SPI verify paths from other tasks, so guarded by a spinlock.
+    enum class FailureCause : uint8_t {
+        SPI_READ_VERIFY = 0,
+        SPI_WRITE_VERIFY,
+        MUTEX,
+        CHANNEL_DATA,
+        DELTA_MILLIS,
+        WITNESS,
+        INVALID_READING,
+        COUNT
+    };
+    static constexpr uint8_t FAILURE_CHANNEL_NONE = 0xFF;
+    static const char *const FAILURE_CAUSE_NAMES[static_cast<uint8_t>(FailureCause::COUNT)] = {
+        "spi_read", "spi_write", "mutex", "channel_data", "delta_millis", "witness", "invalid"
+    };
+    static portMUX_TYPE _failureDiagMux = portMUX_INITIALIZER_UNLOCKED;
+    static uint32_t _failureCauseCount[static_cast<uint8_t>(FailureCause::COUNT)] = {};
+    static uint32_t _failureChannelCount[MAX_CHANNEL_COUNT] = {};
+    static bool _witnessWarned[MAX_CHANNEL_COUNT] = {}; // First witness discard per channel per window is logged at WARNING
+
     // Critical failure tracking (for missed interrupts)
     static uint32_t _criticalFailureCount = 0;
     static uint64_t _firstCriticalFailureTime = 0;
@@ -289,7 +310,9 @@ namespace Ade7953
     static float _readGridFrequency();
 
     // Verification and validation functions
-    static void _recordFailure();
+    static void _recordFailure(FailureCause cause, uint8_t channelIndex = FAILURE_CHANNEL_NONE);
+    static void _resetFailureWindow();
+    static bool _claimWitnessWarning(uint8_t channelIndex);
     static void _checkForTooManyFailures();
     static void _recordCriticalFailure();
     static void _checkForTooManyCriticalFailures();
@@ -494,7 +517,7 @@ namespace Ade7953
         if (isVerificationRequired) {
             if (!_verifyLastSpiCommunication(registerAddress, nBits, longResponse, signedData, false)) {
                 LOG_DEBUG("Failed to verify last read communication for register %lu (0x%04lX). Value was %ld (0x%04lX)", registerAddress, registerAddress, longResponse, longResponse);
-                _recordFailure();
+                _recordFailure(FailureCause::SPI_READ_VERIFY);
                 longResponse = INVALID_SPI_READ_WRITE; // Return an invalid value if verification fails
             }
             releaseMutex(&_spiOperationMutex);
@@ -576,7 +599,7 @@ namespace Ade7953
         if (isVerificationRequired) {
             if (!_verifyLastSpiCommunication(registerAddress, nBits, data, false, true)) {
                 LOG_WARNING("Failed to verify last write communication for register %ld", registerAddress);
-                _recordFailure();
+                _recordFailure(FailureCause::SPI_WRITE_VERIFY);
             }
             releaseMutex(&_spiOperationMutex);
         }
@@ -2023,8 +2046,7 @@ namespace Ade7953
         _stopGridSamplerTask();
 
         // Reset failure counters during cleanup
-        _failureCount = 0;
-        _firstFailureTime = 0;
+        _resetFailureWindow();
         _criticalFailureCount = 0;
         _firstCriticalFailureTime = 0;
         
@@ -4152,7 +4174,7 @@ namespace Ade7953
         // energy. The copy also keeps the 64-bit load from tearing on the 32-bit ESP32.
         if (!acquireMutex(&_meterValuesMutex)) {
             LOG_ERROR("Failed to acquire mutex for meter values");
-            _recordFailure();
+            _recordFailure(FailureCause::MUTEX, channelIndex);
             return false;
         }
         uint64_t millisRead = millis64();
@@ -4163,7 +4185,7 @@ namespace Ade7953
         ChannelData channelData(channelIndex);
         if (!getChannelData(channelData, channelIndex)) {
             LOG_WARNING("Failed to get channel data for channel %u", channelIndex);
-            _recordFailure();
+            _recordFailure(FailureCause::CHANNEL_DATA, channelIndex);
             return false;
         }
 
@@ -4187,7 +4209,7 @@ namespace Ade7953
                 "%s (%lu): delta millis (%llu) is invalid. Discarding reading", 
                 channelData.label, channelIndex, deltaMillis
             );
-            _recordFailure();
+            _recordFailure(FailureCause::DELTA_MILLIS, channelIndex);
             return false;
         }
 
@@ -4281,11 +4303,20 @@ namespace Ade7953
         float currentRms = float(_readCurrentRms(ade7953Channel)) * channelData.ctSpecification.aLsb;
         float apparentPowerFromRms = voltage * currentRms;
         if (MeterLogic::apparentWitnessDiverges(apparentPower, apparentPowerFromRms, APPARENT_WITNESS_MAX_DIVERGENCE, minCurrentValidation * voltage)) {
-            LOG_DEBUG(
-                "%s (%d): RMS witness discard - S_energy %.1fVA vs S_rms %.1fVA (>%.0f%% divergence)",
-                channelData.label, channelIndex, apparentPower, apparentPowerFromRms, APPARENT_WITNESS_MAX_DIVERGENCE * 100.0f
-            );
-            _recordFailure();
+            // First discard per channel per failure window is a WARNING with full context, the rest stay DEBUG
+            if (_claimWitnessWarning(channelIndex)) {
+                LOG_WARNING(
+                    "%s (%d): RMS witness discard - %.1fV, S_energy %.1fVA vs S_rms %.1fVA (Irms %.3fA, >%.0f%% divergence), %llu ms since previous read",
+                    channelData.label, channelIndex, voltage, apparentPower, apparentPowerFromRms, currentRms,
+                    APPARENT_WITNESS_MAX_DIVERGENCE * 100.0f, deltaMillis
+                );
+            } else {
+                LOG_DEBUG(
+                    "%s (%d): RMS witness discard - S_energy %.1fVA vs S_rms %.1fVA (>%.0f%% divergence)",
+                    channelData.label, channelIndex, apparentPower, apparentPowerFromRms, APPARENT_WITNESS_MAX_DIVERGENCE * 100.0f
+                );
+            }
+            _recordFailure(FailureCause::WITNESS, channelIndex);
             return false;
         }
 
@@ -4362,7 +4393,7 @@ namespace Ade7953
             if (current >= minCurrentValidation) {
                 // If the measurement is invalid AND we have enough current flowing (thus we should be reading correct values), then discard the reading
                 LOG_WARNING("%s (%d): Invalid reading (%.1fV, %.1fW, %.3fA, %.1fVAr, %.1fVA, %.3f)", channelData.label, channelIndex, voltage, activePower, current, reactivePower, apparentPower, powerFactor);
-                _recordFailure();
+                _recordFailure(FailureCause::INVALID_READING, channelIndex);
                 return false;
             } else {
                 // If the current is too low, we can assume the readings are not reliable and just set everything to 0
@@ -4506,7 +4537,7 @@ namespace Ade7953
         // Enough checks, now we can set the values
         if (!acquireMutex(&_meterValuesMutex)) {
             LOG_ERROR("Failed to acquire mutex for meter values");
-            _recordFailure();
+            _recordFailure(FailureCause::MUTEX, channelIndex);
             return false;
         }
 
@@ -4976,11 +5007,36 @@ namespace Ade7953
     // Verification and validation functions
     // =====================================
 
-    void _recordFailure() { // Record failure per channel and disable channel
-        
-        LOG_DEBUG("Recording failure for ADE7953 communication");
+    void _resetFailureWindow() {
+        _failureCount = 0;
+        _firstFailureTime = 0;
+        portENTER_CRITICAL(&_failureDiagMux);
+        memset(_failureCauseCount, 0, sizeof(_failureCauseCount));
+        memset(_failureChannelCount, 0, sizeof(_failureChannelCount));
+        memset(_witnessWarned, 0, sizeof(_witnessWarned));
+        portEXIT_CRITICAL(&_failureDiagMux);
+    }
+
+    // True only for the first witness discard of a channel in the current failure window
+    bool _claimWitnessWarning(uint8_t channelIndex) {
+        if (channelIndex >= MAX_CHANNEL_COUNT) return false;
+        portENTER_CRITICAL(&_failureDiagMux);
+        const bool first = !_witnessWarned[channelIndex];
+        _witnessWarned[channelIndex] = true;
+        portEXIT_CRITICAL(&_failureDiagMux);
+        return first;
+    }
+
+    void _recordFailure(FailureCause cause, uint8_t channelIndex) {
+
+        LOG_DEBUG("Recording failure for ADE7953 communication (%s)", FAILURE_CAUSE_NAMES[static_cast<uint8_t>(cause)]);
 
         if (_failureCount == 0) _firstFailureTime = millis64();
+
+        portENTER_CRITICAL(&_failureDiagMux);
+        _failureCauseCount[static_cast<uint8_t>(cause)]++;
+        if (channelIndex < MAX_CHANNEL_COUNT) _failureChannelCount[channelIndex]++;
+        portEXIT_CRITICAL(&_failureDiagMux);
 
         _failureCount++;
         statistics.ade7953ReadingCountFailure++;
@@ -4994,20 +5050,49 @@ namespace Ade7953
             DurationFormat::humanizeDuration(millis64() - _firstFailureTime, failureDurHuman, sizeof(failureDurHuman));
             LOG_DEBUG("Failure timeout exceeded (%s). Resetting failure count (reached %d)", failureDurHuman, _failureCount);
             
-            _failureCount = 0;
-            _firstFailureTime = 0;
-            
+            _resetFailureWindow();
+
             return;
         }
 
         if (_failureCount >= ADE7953_MAX_FAILURES_BEFORE_RESTART) {
-            
-            LOG_FATAL("Too many failures (%d) in ADE7953 communication or readings. Resetting device", _failureCount);
+
+            // Snapshot the breakdown under the lock, format outside it
+            uint32_t causes[static_cast<uint8_t>(FailureCause::COUNT)];
+            uint32_t topChannelCount = 0;
+            uint8_t topChannel = FAILURE_CHANNEL_NONE;
+            portENTER_CRITICAL(&_failureDiagMux);
+            memcpy(causes, _failureCauseCount, sizeof(causes));
+            const uint8_t channelLimit = globalHwProfile->totalChannelCount < MAX_CHANNEL_COUNT ? globalHwProfile->totalChannelCount : MAX_CHANNEL_COUNT;
+            for (uint8_t i = 0; i < channelLimit; i++) {
+                if (_failureChannelCount[i] > topChannelCount) {
+                    topChannelCount = _failureChannelCount[i];
+                    topChannel = i;
+                }
+            }
+            portEXIT_CRITICAL(&_failureDiagMux);
+
+            char breakdown[128] = "";
+            size_t used = 0;
+            for (uint8_t c = 0; c < static_cast<uint8_t>(FailureCause::COUNT) && used < sizeof(breakdown); c++) {
+                if (causes[c] == 0) continue;
+                const int written = snprintf(breakdown + used, sizeof(breakdown) - used, "%s%s=%lu", used ? " " : "", FAILURE_CAUSE_NAMES[c], (unsigned long)causes[c]);
+                if (written < 0 || (size_t)written >= sizeof(breakdown) - used) break;
+                used += written;
+            }
+
+            char topInfo[64] = "";
+            if (topChannel != FAILURE_CHANNEL_NONE) {
+                // Label read without the channel mutex (restart is imminent, a torn label is harmless)
+                snprintf(topInfo, sizeof(topInfo), "; top channel %u '%s' %lu", topChannel, _channelData[topChannel].label, (unsigned long)topChannelCount);
+            }
+
+            LOG_FATAL("Too many failures (%lu) in ADE7953 communication or readings: %s%s. Resetting device",
+                (unsigned long)_failureCount, used ? breakdown : "no cause recorded", topInfo);
             setRestartSystem("Too many failures in ADE7953 communication or readings");
 
             // Reset the failure count and first failure time to avoid infinite loop of setting the restart
-            _failureCount = 0;
-            _firstFailureTime = 0;
+            _resetFailureWindow();
         }
     }
 
