@@ -3500,9 +3500,12 @@ namespace Mqtt
     {
         if (!_initializeLogQueue()) return;
 
+        // Bounded per pass: after an outage the backlog is drained over several loops instead of
+        // blocking the task in one long burst of TLS writes, so the other publishes get their turn.
         LogEntry entry;
         uint32_t loops = 0;
-        while (xQueueReceive(_logQueue, &entry, 0) == pdTRUE && loops < MAX_LOOP_ITERATIONS) { // Time to wait should be 0 so we don't block the publisher
+        while (loops < MQTT_LOG_DRAIN_MAX_PER_LOOP && xQueueReceive(_logQueue, &entry, 0) == pdTRUE) { // Time to wait should be 0 so we don't block the publisher
+            loops++;
             if (CustomNet::isFullyConnected() && _clientMqtt.connected()) {
                 _publishLog(entry);
             } else {
