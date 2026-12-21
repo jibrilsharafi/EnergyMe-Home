@@ -291,6 +291,10 @@ namespace Mqtt
     // topics (the shadow module builds the "shadow/name/<name>/..." suffix).
     bool subscribeReservedThings(const char* finalTopic);
     bool publishReservedThings(JsonDocument& jsonDocument, const char* finalTopic, bool retain = false);
+    // MQTT task only. After a failed publish: true if the broker session is dead (logs one WARNING
+    // per lost session, caller should stop publishing and demote its own failure line), false if
+    // the session is still up (the failure is the caller's to report).
+    bool notePublishFailure(const char* what);
 
     // Config accessors used by the system shadow (04).
     int  getMqttLogLevel();                  // current runtime level int (0..5)

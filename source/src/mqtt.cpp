@@ -365,6 +365,8 @@ namespace Mqtt
 
     // Utilities
     static const char* _getMqttStateReason(int32_t state);
+    static bool _sessionLossLogged = false; // MQTT-task-only; one "session lost" WARNING per session
+    static constexpr uint32_t MQTT_CONNECT_FAILURE_ERROR_THRESHOLD = 5; // Consecutive failures before the connect line becomes ERROR
     bool extractHost(const char* url, char* buffer, size_t bufferSize);
 
     // Public API functions
@@ -638,6 +640,24 @@ namespace Mqtt
         }
         LOG_DEBUG("Subscribed to %s", topic);
         return true;
+    }
+
+    // True once the broker session is known dead. Logs one WARNING per lost session (the flag is
+    // re-armed on the next successful connect). Deliberately not called from _publishJsonStreaming
+    // or _publishLog: pushLog() drops their lines from the cloud queue, and this reason should
+    // reach the cloud once the session is back.
+    static bool _cloudSessionLost(const char* what) {
+        if (_clientMqtt.connected()) return false;
+        if (!_sessionLossLogged) {
+            _sessionLossLogged = true;
+            int32_t state = _clientMqtt.state();
+            LOG_WARNING("Cloud MQTT session lost while publishing %s: %s (%d)", what, _getMqttStateReason(state), state);
+        }
+        return true;
+    }
+
+    bool notePublishFailure(const char* what) {
+        return _cloudSessionLost(what);
     }
 
     bool publishReservedThings(JsonDocument& jsonDocument, const char* finalTopic, bool retain) {
@@ -2872,6 +2892,8 @@ namespace Mqtt
             _publishMqtt.systemDynamic = false;
             _lastMillisSystemDynamicPublished = millis64();
             LOG_DEBUG("System dynamic info published to MQTT");
+        } else if (_cloudSessionLost("system dynamic info")) {
+            LOG_DEBUG("Failed to publish system dynamic info");
         } else {
             LOG_ERROR("Failed to publish system dynamic info");
         }
@@ -2891,6 +2913,8 @@ namespace Mqtt
             _publishMqtt.statistics = false;
             _lastMillisStatisticsPublished = millis64();
             LOG_DEBUG("Statistics published to MQTT");
+        } else if (_cloudSessionLost("statistics")) {
+            LOG_DEBUG("Failed to publish statistics");
         } else {
             LOG_ERROR("Failed to publish statistics");
         }
@@ -2942,10 +2966,8 @@ namespace Mqtt
     }
 
     static void _publishOtaJobsRequest() {
-        if (!_publishOtaJobsRequestJson()) {
-            LOG_ERROR("Failed to publish OTA request");
-            return;
-        }
+        // Failure is already logged in _publishOtaJobsRequestJson()
+        if (!_publishOtaJobsRequestJson()) return;
 
         _publishMqtt.requestOta = false;
     }
@@ -3006,12 +3028,14 @@ namespace Mqtt
     }
 
     static void _checkPublishMqtt() {
-        if (_publishMqtt.meter) {_publishMeter();}
-        if (_publishMqtt.grid) {_publishGrid();}
-        if (_publishMqtt.energy) {_publishEnergy();}
-        if (_publishMqtt.systemDynamic) {_publishSystemDynamic();}
-        if (_publishMqtt.statistics) {_publishStatistics();}
-        if (_publishMqtt.crash) {_publishCrash();}
+        // Once the session is gone, stop the pass: every flag is only cleared on success (energy
+        // and crash are re-armed by their own checks), so the rest are retried after reconnect
+        if (_publishMqtt.meter) {_publishMeter(); if (_cloudSessionLost("meter data")) return;}
+        if (_publishMqtt.grid) {_publishGrid(); if (_cloudSessionLost("grid data")) return;}
+        if (_publishMqtt.energy) {_publishEnergy(); if (_cloudSessionLost("energy data")) return;}
+        if (_publishMqtt.systemDynamic) {_publishSystemDynamic(); if (_cloudSessionLost("system dynamic info")) return;}
+        if (_publishMqtt.statistics) {_publishStatistics(); if (_cloudSessionLost("statistics")) return;}
+        if (_publishMqtt.crash) {_publishCrash(); if (_cloudSessionLost("crash data")) return;}
         if (_publishMqtt.requestOta) {_publishOtaJobsRequest();}
     }
 
@@ -3337,6 +3361,7 @@ namespace Mqtt
         {
             LOG_INFO("Connected to MQTT");
 
+            _sessionLossLogged = false;
             _mqttConnectionAttempt = 0; // Reset attempt counter on success
             _nextMqttConnectionAttemptMillis = 0; // Reset next attempt time
 
@@ -3364,19 +3389,18 @@ namespace Mqtt
                           _getMqttStateReason(currentState), currentState);
                 _taskShouldRun = false; // Signal the task loop to exit (cannot call _stopTask from inside the task: it would deadlock)
                 return false;
-            } else {
-                if (currentState != 0) {
-                    LOG_ERROR("MQTT connection failed with error: %s (%d)", _getMqttStateReason(currentState), currentState);
-                } else {
-                    LOG_ERROR("MQTT connection failed");
-                }
             }
 
             uint64_t backoffDelay = calculateExponentialBackoff(_mqttConnectionAttempt, MQTT_INITIAL_RETRY_INTERVAL, MQTT_MAX_RETRY_INTERVAL, MQTT_RETRY_MULTIPLIER);
             _nextMqttConnectionAttemptMillis = millis64() + backoffDelay;
             char backoffHuman[DURATION_FORMAT_BUFFER_SIZE];
             DurationFormat::humanizeDuration(backoffDelay, backoffHuman, sizeof(backoffHuman));
-            LOG_WARNING("Failed to connect to MQTT (attempt %lu). Reason: %s. Next attempt in %s", _mqttConnectionAttempt, _getMqttStateReason(currentState), backoffHuman);
+            // A short outage stays a WARNING; a persistent one escalates to ERROR
+            if (_mqttConnectionAttempt >= MQTT_CONNECT_FAILURE_ERROR_THRESHOLD) {
+                LOG_ERROR("MQTT connect failed (attempt %lu): %s (%d), next attempt in %s", _mqttConnectionAttempt, _getMqttStateReason(currentState), currentState, backoffHuman);
+            } else {
+                LOG_WARNING("MQTT connect failed (attempt %lu): %s (%d), next attempt in %s", _mqttConnectionAttempt, _getMqttStateReason(currentState), currentState, backoffHuman);
+            }
 
             return false;
         }
@@ -3577,7 +3601,8 @@ namespace Mqtt
             LOG_DEBUG("Meter data published successfully");
             return true;
         } else {
-            LOG_ERROR("Failed to publish meter data");
+            if (_cloudSessionLost("meter data")) LOG_DEBUG("Failed to publish meter data");
+            else LOG_ERROR("Failed to publish meter data");
             return false;
         }
     }
@@ -3692,7 +3717,8 @@ namespace Mqtt
         _constructMqttTopicReservedThings("jobs/get", topic, sizeof(topic));
 
         if (!_publishJsonStreaming(doc, topic)) {
-            LOG_ERROR("Failed to publish OTA request");
+            if (_cloudSessionLost("OTA request")) LOG_DEBUG("Failed to publish OTA request");
+            else LOG_ERROR("Failed to publish OTA request");
             return false;
         }
 

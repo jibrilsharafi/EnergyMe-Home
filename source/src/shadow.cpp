@@ -278,6 +278,10 @@ static void _storeBaseline(uint8_t idx, JsonObjectConst reported) {
     _shadows[idx].lastReported = snap;
 }
 
+// Set when a publish fails with the broker session already dead; checkPublish() then stops the
+// pass so the remaining pending deltas/reports stay queued for the next connection.
+static bool _sessionLostThisPass = false; // MQTT-task-only
+
 // Publish an already-built reported doc and refresh the drift baseline from it.
 // Split out of _publishReported so the drift check can hand over the doc it just
 // built to detect the change, instead of rebuilding the full report a second time.
@@ -285,7 +289,12 @@ static void _publishReportedDoc(uint8_t idx, JsonDocument& doc) {
     char topic[MQTT_TOPIC_BUFFER_SIZE];
     _topicUpdate(_shadows[idx].desc.name, topic, sizeof(topic));
     if (!Mqtt::publishReservedThings(doc, topic)) {
-        LOG_WARNING("Failed to publish reported state for shadow '%s'", _shadows[idx].desc.name);
+        if (Mqtt::notePublishFailure("reported shadow state")) {
+            _sessionLostThisPass = true;
+            LOG_DEBUG("Failed to publish reported state for shadow '%s'", _shadows[idx].desc.name);
+        } else {
+            LOG_WARNING("Failed to publish reported state for shadow '%s'", _shadows[idx].desc.name);
+        }
         return;
     }
     LOG_DEBUG("Published reported state for shadow '%s'", _shadows[idx].desc.name);
@@ -396,7 +405,9 @@ static void _reportIfDrifted(uint8_t idx) {
 
 void checkPublish() {
     _checkSystemLogLevelRevert(); // transient mqtt_log_level revert (flag set by timer task)
+    _sessionLostThisPass = false;
     for (uint8_t i = 0; i < _count; i++) {
+        if (_sessionLostThisPass) return; // Untouched pendingDelta/reportPending are handled after reconnect
         char* delta = nullptr;
         bool report = false;
 
@@ -415,6 +426,7 @@ void checkPublish() {
         }
         if (report) _publishReported(i);
     }
+    if (_sessionLostThisPass) return;
 
     // Drift detect (gated): republish any writable shadow whose reported state
     // changed since its last publish, regardless of source. One periodic diff
@@ -422,7 +434,7 @@ void checkPublish() {
     static uint64_t lastDriftCheck = 0;
     if ((millis64() - lastDriftCheck) > SHADOW_DRIFT_CHECK_INTERVAL_MS) {
         lastDriftCheck = millis64();
-        for (uint8_t i = 0; i < _count; i++) {
+        for (uint8_t i = 0; i < _count && !_sessionLostThisPass; i++) {
             if (_shadows[i].desc.writable) _reportIfDrifted(i);
         }
     }
