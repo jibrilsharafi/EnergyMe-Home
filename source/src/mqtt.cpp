@@ -1146,6 +1146,7 @@ namespace Mqtt
             if (linkUp) {
                 if (_clientMqtt.connected()) {
                     connectedNow = true;
+                    _lastConnectedState = true; // before the pass: a long first pass after a reconnect is not an outage
                     _handleConnectedState();
                 } else {
                     _handleConnecting();
