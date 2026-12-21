@@ -126,20 +126,58 @@ namespace CustomLog
     }
 
     static int _espLogVprintf(const char* format, va_list args) {
-        // Create buffer for the formatted message
-        char buffer[LOG_ESPVPRINTF_CALLBACK_MESSAGE_SIZE];
-        int len = vsnprintf(buffer, sizeof(buffer), format, args);
+        // The IDF emits one line as several vprintf calls (the "E (ms) tag: " prefix, the body,
+        // then the "\n"), so each call is only a fragment. Fragments are accumulated in a static
+        // line buffer and logged once the newline arrives. Any task can log, so the buffer is
+        // guarded by a spinlock held only for the memcpy; formatting and logging happen outside it.
+        // The level letter is taken from the fragment that opened the line, so a body interleaved
+        // with another task's line keeps its level. One stack buffer only: system tasks are small.
+        static portMUX_TYPE lineMux = portMUX_INITIALIZER_UNLOCKED;
+        static char lineBuffer[LOG_ESPVPRINTF_CALLBACK_MESSAGE_SIZE];
+        static size_t lineLength = 0;
+        static char lineLevel = 0;
+
+        va_list argsCopy;
+        va_copy(argsCopy, args);
+        char fragment[LOG_ESPVPRINTF_CALLBACK_MESSAGE_SIZE];
+        int len = vsnprintf(fragment, sizeof(fragment), format, argsCopy);
+        va_end(argsCopy);
 
         if (len > 0) {
-            // Remove newlines and clean up the message
-            if (buffer[len - 1] == '\n') {
-                buffer[len - 1] = '\0';
-            }
+            size_t fragmentLength = (size_t)len < sizeof(fragment) ? (size_t)len : sizeof(fragment) - 1;
+            const bool endsLine = fragment[fragmentLength - 1] == '\n';
+            const char fragmentLevel = (fragmentLength > 2 && fragment[1] == ' ' && fragment[2] == '(') ? fragment[0] : 0;
 
-            // Map to ERROR for ESP error logs, WARNING for others
-            if (strstr(buffer, "E (") != nullptr) LOG_ERROR("[ESP-IDF] %s", buffer);
-            else if (strstr(buffer, "W (") != nullptr) LOG_WARNING("[ESP-IDF] %s", buffer);
-            else LOG_INFO("[ESP-IDF] %s", buffer);
+            bool flush = false;
+            char level = 0;
+            size_t completeLength = 0;
+
+            taskENTER_CRITICAL(&lineMux);
+            if (lineLength == 0 || fragmentLevel != 0) lineLevel = fragmentLevel;
+            size_t space = sizeof(lineBuffer) - 1 - lineLength;
+            size_t toCopy = fragmentLength < space ? fragmentLength : space;
+            memcpy(lineBuffer + lineLength, fragment, toCopy);
+            lineLength += toCopy;
+            if (endsLine || lineLength >= sizeof(lineBuffer) - 1) {
+                memcpy(fragment, lineBuffer, lineLength); // fragment is consumed: reuse it for the complete line
+                completeLength = lineLength;
+                level = lineLevel;
+                lineLength = 0;
+                lineLevel = 0;
+                flush = true;
+            }
+            taskEXIT_CRITICAL(&lineMux);
+
+            if (flush) {
+                while (completeLength > 0 && (fragment[completeLength - 1] == '\n' || fragment[completeLength - 1] == '\r')) completeLength--;
+                fragment[completeLength] = '\0';
+
+                if (completeLength > 0) {
+                    if (level == 'E') LOG_ERROR("[ESP-IDF] %s", fragment);
+                    else if (level == 'W') LOG_WARNING("[ESP-IDF] %s", fragment);
+                    else LOG_INFO("[ESP-IDF] %s", fragment);
+                }
+            }
         }
 
         // Also print to serial for debugging

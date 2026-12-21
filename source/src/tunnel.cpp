@@ -827,7 +827,7 @@ namespace Tunnel
             _taskHandle = nullptr;
             return;
         }
-        LOG_INFO("LAN tunnel ready (%s)", _enabled ? "enabled" : "disabled");
+        LOG_DEBUG("LAN tunnel ready (%s)", _enabled ? "enabled" : "disabled");
     }
 
     void stop() { stopTaskGracefully(&_taskHandle, "tunnel task"); }

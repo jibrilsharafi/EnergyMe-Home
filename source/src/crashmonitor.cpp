@@ -249,7 +249,7 @@ namespace CrashMonitor
         _resetCount++;
         _consecutiveResetCount++;
 
-        LOG_INFO(
+        LOG_DEBUG(
             "Boot tracking - Crashes: %d (%d consecutive), Resets: %d (%d consecutive), Quick restarts: %lu",
             _crashCount, _consecutiveCrashCount, _resetCount, _consecutiveResetCount, _quickRestartCount
         );
@@ -323,7 +323,7 @@ namespace CrashMonitor
         // After stable operation, reset the consecutive counters
         bool hadCounters = _consecutiveCrashCount > 0 || _consecutiveResetCount > 0;
         if (hadCounters) {
-            LOG_INFO("Stable operation achieved (%lu seconds), resetting consecutive crash/reset counters", COUNTERS_RESET_TIMEOUT / 1000);
+            LOG_DEBUG("Stable operation achieved (%lu seconds), resetting consecutive crash/reset counters", COUNTERS_RESET_TIMEOUT / 1000);
             LOG_DEBUG("Was: crashes=%d, resets=%d", _consecutiveCrashCount, _consecutiveResetCount);
         }
 
