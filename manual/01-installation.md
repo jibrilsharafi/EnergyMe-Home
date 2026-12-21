@@ -82,7 +82,7 @@ The device comes with **two wires already connected** to the internal power term
 4. On a **three-phase supply**, write down which line (L1, L2 or L3) the brown wire is connected to: this is the device's **supply phase**, set at the top of the **Channels** page in [§4.5](02-setup.md#45-configure-each-channel). On a single-phase home there is nothing to write down.
 
 > **ⓘ NOTE: No neutral in the panel**  
-> The device does not need a neutral. Its power supply and voltage input are isolated and only need about 230 V between the brown and the blue wire, so on a supply with no neutral (two lines at 230 V, or a three-phase supply at 3×230 V) connect the **blue wire to a second line** instead of the neutral bar, protected like the brown one. On a three-phase supply write down both lines. See [Appendix B.6](appendices.md#b6-supply-without-neutral).
+> The device does not need a neutral. Its power supply and voltage input are isolated and only need 100 to 240 V between the brown and the blue wire, so on a supply with no neutral (two lines at 230 V, or a three-phase supply at 3×230 V) connect the **blue wire to a second line** instead of the neutral bar, protected like the brown one. On a three-phase supply write down both lines. See [Appendix B.6](appendices.md#b6-supply-without-neutral).
 
 > **ⓘ NOTE: Upstream breaker (recommended)**  
 > The device has an internal 500 mA fuse, so a dedicated breaker is **not mandatory**. As best practice, you can fit a **1-2 A breaker** upstream of the device.

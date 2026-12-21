@@ -205,7 +205,7 @@ The check runs only while the guided setup is open and stops when you press **Fi
 
 ### B.6 Supply without neutral
 
-Some buildings have no neutral conductor: old Italian installations and IT grids (Norway, Belgium, Iceland) distribute 230 V between two or three lines. The device does not need a neutral. Its power supply and voltage input are isolated and only need 90 to 265 V between the brown and the blue wire, so on a supply without neutral the two wires simply go on two lines.
+Some buildings have no neutral conductor: old Italian installations and IT grids (Norway, Belgium, Iceland) distribute 230 V between two or three lines. The device does not need a neutral. Its power supply and voltage input are isolated and only need 100 to 240 V between the brown and the blue wire, so on a supply without neutral the two wires simply go on two lines.
 
 #### Two lines (single phase, or split phase without neutral)
 

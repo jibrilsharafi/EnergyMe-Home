@@ -70,7 +70,7 @@ The metering chain monitors single-phase and (as derived single-phase per leg) t
 
 Three-phase systems are monitored per leg, each on its own channel, against the single measured voltage: off-phase channels are rotated by ±120° assuming a balanced supply. The board is a single-phase metering platform, not a true polyphase meter.
 
-The power supply and the voltage transformer are galvanically isolated and only need 90 to 265 V RMS between the L and N terminals, so without a neutral the two terminals simply go on two lines. On a three-phase supply without neutral the voltage is line to line and the firmware corrects the line CTs (`noNeutral` setting); 3 × 400 V without neutral and two-CT (Aron) metering are not supported.
+The power supply and the voltage transformer are galvanically isolated and only need 100 to 240 V between the L and N terminals, so without a neutral the two terminals simply go on two lines. On a three-phase supply without neutral the voltage is line to line and the firmware corrects the line CTs (`noNeutral` setting); 3 × 400 V without neutral and two-CT (Aron) metering are not supported.
 
 ---
 
