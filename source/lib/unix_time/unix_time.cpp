@@ -26,4 +26,9 @@ uint64_t nearestUtcHourSeconds(uint64_t unixSeconds) {
     return (unixSeconds + 1800ULL) / 3600ULL * 3600ULL;
 }
 
+uint64_t rebuildPreSyncTime(uint64_t eventUnixMs, uint64_t eventMillis, uint64_t nowUnixMs, uint64_t nowMillis) {
+    if (isValid(eventUnixMs) || !isValid(nowUnixMs) || eventMillis > nowMillis) return eventUnixMs;
+    return nowUnixMs - (nowMillis - eventMillis);
+}
+
 } // namespace UnixTime
