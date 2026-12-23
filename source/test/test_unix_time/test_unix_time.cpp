@@ -116,6 +116,51 @@ void test_nearest_hour_before_midnight_rolls_into_next_day(void) {
 // Runner
 // ============================================================================
 
+// ============================================================================
+// rebuildPreSyncTime
+// ============================================================================
+
+constexpr uint64_t NOW_UNIX_MS = 1798050000000ULL;
+constexpr uint64_t NOW_MILLIS = 20000;
+
+void test_rebuild_pre_sync_entry_uses_its_age(void) {
+    // Stamped 4.232 s after 1970 because the clock was not set yet
+    TEST_ASSERT_EQUAL_UINT64(NOW_UNIX_MS - 16000, rebuildPreSyncTime(4232, 4000, NOW_UNIX_MS, NOW_MILLIS));
+}
+
+void test_rebuild_keeps_synced_entry(void) {
+    uint64_t synced = NOW_UNIX_MS - 1234;
+    TEST_ASSERT_EQUAL_UINT64(synced, rebuildPreSyncTime(synced, 4000, NOW_UNIX_MS, NOW_MILLIS));
+}
+
+void test_rebuild_keeps_valid_but_wrong_entry(void) {
+    // Years off (manual set, stale clock): not ours to second-guess
+    TEST_ASSERT_EQUAL_UINT64(MIN_MILLISECONDS, rebuildPreSyncTime(MIN_MILLISECONDS, 4000, NOW_UNIX_MS, NOW_MILLIS));
+}
+
+void test_rebuild_without_synced_clock_keeps_entry(void) {
+    TEST_ASSERT_EQUAL_UINT64(4232, rebuildPreSyncTime(4232, 4000, 20232, NOW_MILLIS));
+}
+
+void test_rebuild_entry_later_than_reference_keeps_entry(void) {
+    TEST_ASSERT_EQUAL_UINT64(4232, rebuildPreSyncTime(4232, NOW_MILLIS + 1, NOW_UNIX_MS, NOW_MILLIS));
+}
+
+void test_rebuild_entry_at_reference_is_now(void) {
+    TEST_ASSERT_EQUAL_UINT64(NOW_UNIX_MS, rebuildPreSyncTime(4232, NOW_MILLIS, NOW_UNIX_MS, NOW_MILLIS));
+}
+
+void test_rebuild_follows_later_clock_correction(void) {
+    uint64_t corrected = NOW_UNIX_MS + 3600000;
+    TEST_ASSERT_EQUAL_UINT64(corrected - 16000, rebuildPreSyncTime(4232, 4000, corrected, NOW_MILLIS));
+}
+
+void test_rebuild_with_millis_beyond_32_bits(void) {
+    uint64_t nowMillis = (1ULL << 32) + 500;
+    uint64_t eventMillis = (1ULL << 32) - 500;
+    TEST_ASSERT_EQUAL_UINT64(NOW_UNIX_MS - 1000, rebuildPreSyncTime(4232, eventMillis, NOW_UNIX_MS, nowMillis));
+}
+
 int main(int argc, char **argv) {
     UNITY_BEGIN();
 
@@ -140,6 +185,15 @@ int main(int argc, char **argv) {
     RUN_TEST(test_distance_from_nearest_hour_on_both_sides);
     RUN_TEST(test_nearest_hour_rounds_to_closest);
     RUN_TEST(test_nearest_hour_before_midnight_rolls_into_next_day);
+
+    RUN_TEST(test_rebuild_pre_sync_entry_uses_its_age);
+    RUN_TEST(test_rebuild_keeps_synced_entry);
+    RUN_TEST(test_rebuild_keeps_valid_but_wrong_entry);
+    RUN_TEST(test_rebuild_without_synced_clock_keeps_entry);
+    RUN_TEST(test_rebuild_entry_later_than_reference_keeps_entry);
+    RUN_TEST(test_rebuild_entry_at_reference_is_now);
+    RUN_TEST(test_rebuild_follows_later_clock_correction);
+    RUN_TEST(test_rebuild_with_millis_beyond_32_bits);
 
     return UNITY_END();
 }

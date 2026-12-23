@@ -33,4 +33,11 @@ uint64_t millisFromNearestUtcHour(uint64_t unixMs);
 // Rounded as a whole instant, so 23:59:30 becomes 00:00 of the next day (not "24:00")
 uint64_t nearestUtcHourSeconds(uint64_t unixSeconds);
 
+// Time of an event stamped before the clock was set (1970 plus the uptime), rebuilt from
+// its millis-since-boot against a later reading of both from the same boot. Reading the
+// clock at use, not at the sync, follows later NTP corrections. A valid event time is
+// kept, even a wrong one. So is the original when there is nothing to rebuild from: the
+// clock is still not set, or the event is later than the reference.
+uint64_t rebuildPreSyncTime(uint64_t eventUnixMs, uint64_t eventMillis, uint64_t nowUnixMs, uint64_t nowMillis);
+
 } // namespace UnixTime
