@@ -141,3 +141,4 @@ This project contains both software and hardware components:
 - **Hardware**: Licensed under the [CERN Open Hardware Licence Version 2 - Strongly Reciprocal](LICENSE-HARDWARE) (CERN-OHL-S-2.0)
 
 See the respective license files for full details.
+
