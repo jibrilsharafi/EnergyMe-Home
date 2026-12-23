@@ -78,7 +78,7 @@ Every PR gets a round of **code-review agents** and a **simplification agent** b
 
 ## Agent behaviour
 
-- **Free to compile.** Run `pio run` after code edits to verify the build whenever useful, without waiting to be asked. OTA/flashing still requires explicit request.
+- **Free to compile.** Run `pio run` after code edits to verify the build whenever useful, without waiting to be asked. OTA/flashing still requires explicit request, except on the two mini PC test bench meters, which the bench agent may flash, reset and test freely.
 - Don't create new files (especially Markdown/docs) unless explicitly asked.
 - Don't remove TODO/FIXME comments unless the underlying task is done.
 - Be concise; stick to the request.
