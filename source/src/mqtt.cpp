@@ -2981,7 +2981,10 @@ namespace Mqtt
         SpiRamAllocator allocator;
         JsonDocument doc(&allocator);
         char timestamp[TIMESTAMP_ISO_BUFFER_SIZE];
-        AdvancedLogger::getTimestampIsoUtcFromUnixTimeMilliseconds(entry.unixTimeMilliseconds, timestamp, sizeof(timestamp));
+        // Boot lines are queued before the first time sync and would reach the cloud dated 1970
+        uint64_t unixMs = UnixTime::rebuildPreSyncTime(entry.unixTimeMilliseconds, entry.millis,
+                                                       CustomTime::getUnixTimeMilliseconds(), millis64());
+        AdvancedLogger::getTimestampIsoUtcFromUnixTimeMilliseconds(unixMs, timestamp, sizeof(timestamp));
         
         doc["timestamp"] = timestamp;
         doc["millis"] = entry.millis;
