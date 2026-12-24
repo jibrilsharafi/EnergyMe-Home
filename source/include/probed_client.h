@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <Arduino.h>
 #include <Client.h>
 
 #include "mqtt_delivery_probe.h"
@@ -35,7 +36,14 @@ public:
         return written;
     }
 
-    int available() override { return _inner.available(); }
+    // PubSubClient::connect() spins on this for up to 15 s waiting for the CONNACK, without ever
+    // yielding: a broker that takes over 5 s, or hangs up without answering, starved the idle
+    // task and tripped the task watchdog
+    int available() override {
+        int count = _inner.available();
+        if (count <= 0) delay(1);
+        return count;
+    }
 
     int read() override {
         int value = _inner.read();

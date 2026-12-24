@@ -13,7 +13,16 @@ namespace CustomMqtt
     // ==========================================================
     
     // MQTT client objects
-    static WiFiClient _net;
+    // Lets the idle task run while PubSubClient::connect() spins on available() (see ProbedClient)
+    class YieldingWiFiClient : public WiFiClient {
+    public:
+        int available() override {
+            int count = WiFiClient::available();
+            if (count <= 0) delay(1);
+            return count;
+        }
+    };
+    static YieldingWiFiClient _net;
     static PubSubClient _mqttClient(_net);
     
     // State variables
