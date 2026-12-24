@@ -19,7 +19,7 @@
 
 - [x] 3.1 Check window (D2): open while setup is not done or for 2 hours after `setup/start`; closed by `setup/complete`, timeout, reboot of a `setup/start` window; evidence dropped at close
 - [x] 3.2 Line detection from group label, role, active, non-split and three phases; identity keyed on label + channel set
-- [x] 3.3 Evidence tap after the RMS witness in `_readMeterValues` (raw pair x deltaMillis, double, 3% gate, signed axial, pre-clamp RMS current), minute pairs; only inside the window
+- [x] 3.3 Evidence tap after the powers are computed in `_readMeterValues` (raw pair x deltaMillis, double, 3% gate, signed axial, pre-clamp RMS current), minute pairs; only inside the window
 - [x] 3.4 Evaluation at each closed minute and after any configuration write to a line, in the meter task; snapshot with generation under `_channelDataMutex`
 - [x] 3.5 Detector hold (D6): no flip of load/PV channels on three-phase devices while the window is open; arms and counters kept
 - [x] 3.6 Atomic line apply with rollback (D5); generated labels follow the phase
