@@ -143,6 +143,10 @@
 #define MQTT_LOOP_INTERVAL 100 // Interval between two MQTT loop checks
 #define MQTT_LOG_DRAIN_BUDGET_MS 200 // Time per loop pass spent draining the cloud log queue
 #define MQTT_LOOP_INTERVAL_TUNNEL 10 // While a LAN tunnel session is open
+#define MQTT_STOP_PUBLISH_BUDGET_MS 2500 // From the stop request to the end of the last publishes, inside TASK_STOPPING_TIMEOUT
+#define MQTT_STOP_PING_TIMEOUT_MS 1000 // Wait for the broker's answer before those publishes
+#define MQTT_STOP_CONFIRM_RESERVE_MS 300 // Of that time, kept for the broker to confirm them
+#define MQTT_STOP_POLL_INTERVAL_MS 5
 
 // Notification bit alongside TASK_NOTIFY_SHUTDOWN_BIT (constants.h) that wakes
 // the MQTT task immediately instead of waiting up to MQTT_LOOP_INTERVAL - see
