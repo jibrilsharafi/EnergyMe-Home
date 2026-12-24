@@ -91,8 +91,7 @@ static ExpandStatus expand(const char *tmpl, const Resolver *chain, size_t chain
 }
 
 static ExpandStatus expandFresh(const char *tmpl, const Resolver *chain, size_t chainLength) {
-    ExpandResult r;
-    memset(&r, 0, sizeof(r));
+    ExpandResult r = {};
     return expand(tmpl, chain, chainLength, &r);
 }
 
@@ -297,8 +296,7 @@ void test_encode_json(void) {
 void test_template_sensitive_propagates(void) {
     FixedResolver secret{"secret", "hunter2", true, 0};
     Resolver chain[] = {{fixedResolve, &secret}, {echoResolve, nullptr}};
-    ExpandResult r;
-    memset(&r, 0, sizeof(r));
+    ExpandResult r = {};
     TEST_ASSERT_TRUE(expand("${echo:a}", chain, 2, &r) == ExpandStatus::OK);
     TEST_ASSERT_FALSE(r.sensitive);
     TEST_ASSERT_TRUE(expand("k=${secret:t|url}", chain, 2, &r) == ExpandStatus::OK);
@@ -310,19 +308,18 @@ void test_template_sensitive_propagates(void) {
 }
 
 void test_template_cap_overflow(void) {
-    ExpandResult r;
-    memset(&r, 0, sizeof(r));
+    ExpandResult r = {};
     TEST_ASSERT_TRUE(expand("12345", nullptr, 0, &r, 5) == ExpandStatus::OK);
     TEST_ASSERT_EQUAL_size_t(5, r.length);
-    memset(&r, 0, sizeof(r));
+    r = {};
     TEST_ASSERT_TRUE(expand("123456", nullptr, 0, &r, 5) == ExpandStatus::TOO_LONG);
-    memset(&r, 0, sizeof(r));
+    r = {};
     TEST_ASSERT_TRUE(expand("12${echo:abc}", ECHO, 1, &r, 5) == ExpandStatus::OK);
-    memset(&r, 0, sizeof(r));
+    r = {};
     TEST_ASSERT_TRUE(expand("12${echo:abcd}", ECHO, 1, &r, 5) == ExpandStatus::TOO_LONG);
-    memset(&r, 0, sizeof(r));
+    r = {};
     TEST_ASSERT_TRUE(expand("${echo:abcd|b64}", ECHO, 1, &r, 7) == ExpandStatus::TOO_LONG); // "YWJjZA==" is 8
-    memset(&r, 0, sizeof(r));
+    r = {};
     TEST_ASSERT_TRUE(expand("${echo:abcd|b64}", ECHO, 1, &r, 8) == ExpandStatus::OK);
     TEST_ASSERT_EQUAL_STRING("YWJjZA==", gOut);
 }
@@ -330,8 +327,7 @@ void test_template_cap_overflow(void) {
 void test_template_resolver_failed(void) {
     FailingResolver f{"SECRET_UNAVAILABLE"};
     Resolver chain[] = {{failingResolve, &f}};
-    ExpandResult r;
-    memset(&r, 0, sizeof(r));
+    ExpandResult r = {};
     TEST_ASSERT_TRUE(expand("${secret:t}", chain, 1, &r) == ExpandStatus::RESOLVER_FAILED);
     TEST_ASSERT_EQUAL_STRING("SECRET_UNAVAILABLE", r.reasonCode);
     TEST_ASSERT_EQUAL_STRING("slot empty", r.reasonDetail);
@@ -339,7 +335,7 @@ void test_template_resolver_failed(void) {
     // Without its own reason the failure still refuses the request
     FailingResolver plain{nullptr};
     Resolver chain2[] = {{failingResolve, &plain}};
-    memset(&r, 0, sizeof(r));
+    r = {};
     ExpandStatus s = expand("${secret:t}", chain2, 1, &r);
     TEST_ASSERT_TRUE(s == ExpandStatus::RESOLVER_FAILED || s == ExpandStatus::BAD_TEMPLATE);
 }
