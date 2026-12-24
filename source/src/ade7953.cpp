@@ -86,6 +86,7 @@ namespace Ade7953
     // Failure tracking
     static uint32_t _failureCount = 0;
     static uint64_t _firstFailureTime = 0;
+    static uint64_t _readingCountAtFirstFailure = 0;
 
     // Why failures were recorded in the current window (diagnostics only, reset with _failureCount).
     // Touched by the meter task and by SPI verify paths from other tasks, so guarded by a spinlock.
@@ -108,6 +109,15 @@ namespace Ade7953
     static uint32_t _failureChannelCount[MAX_CHANNEL_COUNT] = {};
     static uint64_t _witnessLastWarnMs[MAX_CHANNEL_COUNT] = {}; // 0 = never warned
     static constexpr uint64_t WITNESS_WARN_INTERVAL_MS = 3600000ULL; // own clock: the 60 s failure window would re-arm it every minute
+    static uint64_t _rejectedReadingsLastWarnMs = 0; // 0 = never warned
+
+    // IRMS when the current energy window opened, per ADE7953 channel (meter task only)
+    struct WindowStartRms {
+        int32_t raw = INVALID_SPI_READ_WRITE;
+        uint64_t millis = 0;
+    };
+    static WindowStartRms _windowStartRms[2]; // Indexed by Ade7953Channel
+    static uint64_t _muxSwitchMillis = 0;
 
     // Critical failure tracking (for missed interrupts)
     static uint32_t _criticalFailureCount = 0;
@@ -314,6 +324,8 @@ namespace Ade7953
     static void _recordFailure(FailureCause cause, uint8_t channelIndex = FAILURE_CHANNEL_NONE);
     static void _resetFailureWindow();
     static bool _claimWitnessWarning(uint8_t channelIndex);
+    static void _storeWindowStartRms(Ade7953Channel ade7953Channel, int32_t raw);
+    static float _getWindowStartRmsLsb(Ade7953Channel ade7953Channel); // NaN when unknown
     static void _checkForTooManyFailures();
     static void _recordCriticalFailure();
     static void _checkForTooManyCriticalFailures();
@@ -2206,6 +2218,10 @@ namespace Ade7953
             // the register is non-destructive and auto-latches per window).
             LOG_VERBOSE("Skipping contaminated post-switch window for Channel B (channel %lu)", _currentChannel);
             _hasToSkipReading = false;
+            // After a late switch the window now opening still holds part of the previous channel, and so
+            // does IRMS: its mix would always fall between the two ends. Compare the end only.
+            const bool isSettled = millis64() - _muxSwitchMillis >= _sampleTime / 2;
+            _storeWindowStartRms(Ade7953Channel::B, isSettled ? _readCurrentRms(Ade7953Channel::B) : INVALID_SPI_READ_WRITE);
         } else {
             // Next linecyc we skip since we changed channel
             _hasToSkipReading = true;
@@ -2252,6 +2268,7 @@ namespace Ade7953
                 // For channels 1+, look up the physical mux channel via muxChannelMap
                 // (logical index _currentChannel - 1 → physical Y-channel on the 74HC4067).
                 if (_currentChannel != INVALID_CHANNEL) Multiplexer::setChannel(globalHwProfile->muxChannelMap[_currentChannel - 1]);
+                _muxSwitchMillis = millis64();
             } else {
                 LOG_DEBUG("OTA in progress, skipping channel switching to avoid timing issues");
             }
@@ -4301,19 +4318,23 @@ namespace Ade7953
         // APPARENT-vs-APPARENT only (S_rms = voltage x IRMS) so power factor never false-trips, and
         // discard on a large divergence. NOT a timing/deltaMillis guard: that false-rejects valid
         // close-in-time reads (see openspec harden-meter-energy-window-glitches design.md).
-        float currentRms = float(_readCurrentRms(ade7953Channel)) * channelData.ctSpecification.aLsb;
+        const int32_t currentRmsRaw = _readCurrentRms(ade7953Channel);
+        float currentRms = float(currentRmsRaw) * channelData.ctSpecification.aLsb;
         float apparentPowerFromRms = voltage * currentRms;
-        if (MeterLogic::apparentWitnessDiverges(apparentPower, apparentPowerFromRms, APPARENT_WITNESS_MAX_DIVERGENCE, minCurrentValidation * voltage)) {
+        const float apparentPowerFromRmsStart = voltage * _getWindowStartRmsLsb(ade7953Channel) * channelData.ctSpecification.aLsb;
+        // Channel A is read at every CYCEND: the end of this window is the start of the next one
+        if (ade7953Channel == Ade7953Channel::A) _storeWindowStartRms(ade7953Channel, currentRmsRaw);
+        if (MeterLogic::apparentWitnessDiverges(apparentPower, apparentPowerFromRms, APPARENT_WITNESS_MAX_DIVERGENCE, minCurrentValidation * voltage, apparentPowerFromRmsStart)) {
             if (_claimWitnessWarning(channelIndex)) {
                 LOG_WARNING(
-                    "%s (%d): RMS witness discard - %.1fV, S_energy %.1fVA vs S_rms %.1fVA (Irms %.3fA, >%.0f%% divergence), %llu ms since previous read",
-                    channelData.label, channelIndex, voltage, apparentPower, apparentPowerFromRms, currentRms,
+                    "%s (%d): RMS witness discard - %.1fV, S_energy %.1fVA vs S_rms %.1fVA (%.1fVA at window start, Irms %.3fA, >%.0f%% divergence), %llu ms since previous read",
+                    channelData.label, channelIndex, voltage, apparentPower, apparentPowerFromRms, apparentPowerFromRmsStart, currentRms,
                     APPARENT_WITNESS_MAX_DIVERGENCE * 100.0f, deltaMillis
                 );
             } else {
                 LOG_DEBUG(
-                    "%s (%d): RMS witness discard - S_energy %.1fVA vs S_rms %.1fVA (>%.0f%% divergence)",
-                    channelData.label, channelIndex, apparentPower, apparentPowerFromRms, APPARENT_WITNESS_MAX_DIVERGENCE * 100.0f
+                    "%s (%d): RMS witness discard - S_energy %.1fVA vs S_rms %.1fVA (%.1fVA at window start, >%.0f%% divergence)",
+                    channelData.label, channelIndex, apparentPower, apparentPowerFromRms, apparentPowerFromRmsStart, APPARENT_WITNESS_MAX_DIVERGENCE * 100.0f
                 );
             }
             _recordFailure(FailureCause::WITNESS, channelIndex);
@@ -5028,11 +5049,28 @@ namespace Ade7953
         return claim;
     }
 
+    void _storeWindowStartRms(Ade7953Channel ade7953Channel, int32_t raw) {
+        WindowStartRms &start = _windowStartRms[static_cast<uint8_t>(ade7953Channel)];
+        start.raw = raw;
+        start.millis = millis64();
+    }
+
+    float _getWindowStartRmsLsb(Ade7953Channel ade7953Channel) {
+        const WindowStartRms &start = _windowStartRms[static_cast<uint8_t>(ade7953Channel)];
+        // Older than one window: a CYCEND was missed or its reading ended early. IRMS is a 24-bit
+        // unsigned value, so a negative one is INVALID_SPI_READ_WRITE.
+        if (start.raw < 0 || millis64() - start.millis > _sampleTime * 3 / 2) return NAN;
+        return float(start.raw);
+    }
+
     void _recordFailure(FailureCause cause, uint8_t channelIndex) {
 
         LOG_DEBUG("Recording failure for ADE7953 communication (%s)", FAILURE_CAUSE_NAMES[static_cast<uint8_t>(cause)]);
 
-        if (_failureCount == 0) _firstFailureTime = millis64();
+        if (_failureCount == 0) {
+            _firstFailureTime = millis64();
+            _readingCountAtFirstFailure = statistics.ade7953ReadingCount;
+        }
 
         portENTER_CRITICAL(&_failureDiagMux);
         _failureCauseCount[static_cast<uint8_t>(cause)]++;
@@ -5073,6 +5111,21 @@ namespace Ade7953
             }
             portEXIT_CRITICAL(&_failureDiagMux);
 
+            // A witness discard is one implausible reading from a chip that answers: a field device
+            // restarted 55 times in one night on those without clearing them. They only count when
+            // no reading at all gets through.
+            const uint64_t acceptedReadings = statistics.ade7953ReadingCount - _readingCountAtFirstFailure;
+            uint32_t otherFailures = 0;
+            for (uint8_t c = 0; c < static_cast<uint8_t>(FailureCause::COUNT); c++) {
+                if (c != static_cast<uint8_t>(FailureCause::WITNESS)) otherFailures += causes[c];
+            }
+            const bool restart = acceptedReadings == 0 || otherFailures >= ADE7953_MAX_FAILURES_BEFORE_RESTART;
+            const uint64_t nowMs = millis64();
+            if (!restart) {
+                if (_rejectedReadingsLastWarnMs != 0 && nowMs - _rejectedReadingsLastWarnMs < WITNESS_WARN_INTERVAL_MS) return;
+                _rejectedReadingsLastWarnMs = nowMs;
+            }
+
             char breakdown[128] = "";
             size_t used = 0;
             for (uint8_t c = 0; c < static_cast<uint8_t>(FailureCause::COUNT) && used < sizeof(breakdown); c++) {
@@ -5084,12 +5137,18 @@ namespace Ade7953
 
             char topInfo[64] = "";
             if (topChannel != FAILURE_CHANNEL_NONE) {
-                // Label read without the channel mutex (restart is imminent, a torn label is harmless)
+                // Label read without the channel mutex (a torn label is harmless)
                 snprintf(topInfo, sizeof(topInfo), "; top channel %u '%s' %lu", topChannel, _channelData[topChannel].label, (unsigned long)topChannelCount);
             }
 
-            LOG_FATAL("Too many failures (%lu) in ADE7953 communication or readings: %s%s. Resetting device",
-                (unsigned long)_failureCount, used ? breakdown : "no cause recorded", topInfo);
+            if (!restart) {
+                LOG_WARNING("Many ADE7953 readings rejected (%lu in %llu s, %llu accepted): %s%s. The chip answers, not restarting",
+                    (unsigned long)_failureCount, (nowMs - _firstFailureTime) / 1000, acceptedReadings, breakdown, topInfo);
+                return;
+            }
+
+            LOG_FATAL("Too many failures (%lu in %llu s, %llu readings accepted) in ADE7953 communication or readings: %s%s. Resetting device",
+                (unsigned long)_failureCount, (nowMs - _firstFailureTime) / 1000, acceptedReadings, used ? breakdown : "no cause recorded", topInfo);
             setRestartSystem("Too many failures in ADE7953 communication or readings");
 
             // Reset the failure count and first failure time to avoid infinite loop of setting the restart

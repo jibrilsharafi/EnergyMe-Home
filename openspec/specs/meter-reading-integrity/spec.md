@@ -42,7 +42,7 @@ Because published readings can repeat within a window once reads are non-destruc
 
 ### Requirement: RMS witness cross-check on every channel's reading
 
-Every channel derives active, reactive, and apparent power from the energy registers (a channel on another line of a three-phase supply rotates its active/reactive pair into its own line; apparent energy is not rotated). On every channel's reading, the system SHALL read the independent `IRMS` register and compare apparent power derived from energy (`APENERGY / _sampleTime`) against apparent power derived from RMS (`voltage x IRMS`). The comparison SHALL be apparent-against-apparent only, never active-against-apparent, so legitimately low power-factor loads never cause a false rejection. When the two estimates diverge beyond the calibrated tolerance, the system SHALL discard the reading through the existing invalid-reading path. `IRMS` is never published; current remains derived from apparent energy (an off-phase channel also uses `IRMS` for its no-load gate).
+Every channel derives active, reactive, and apparent power from the energy registers (a channel on another line of a three-phase supply rotates its active/reactive pair into its own line; apparent energy is not rotated). On every channel's reading, the system SHALL read the independent `IRMS` register and compare apparent power derived from energy (`APENERGY / _sampleTime`) against apparent power derived from RMS (`voltage x IRMS`). The comparison SHALL be apparent-against-apparent only, never active-against-apparent, so legitimately low power-factor loads never cause a false rejection. The energy is an average over the whole accumulation window while `IRMS` follows the load within a fraction of it, so the system SHALL also read `IRMS` at the start of the window and SHALL accept an energy-derived apparent power that lies anywhere between the two RMS-derived ones, each widened by the calibrated tolerance. When the start of the window is unknown (first reading, late window, late mux switch), the comparison SHALL use the end of the window only. When the energy-derived estimate falls outside that range, the system SHALL discard the reading through the existing invalid-reading path. `IRMS` is never published; current remains derived from apparent energy (an off-phase channel also uses `IRMS` for its no-load gate).
 
 #### Scenario: Partial-window or mux artifact while current still flows
 
@@ -64,6 +64,16 @@ Every channel derives active, reactive, and apparent power from the energy regis
 - **WHEN** a valid reading arrives a short wall-clock interval after the previous one but is physically consistent (energy-derived apparent power agrees with `voltage x IRMS`)
 - **THEN** the reading is accepted (the check is physical, not timing-based)
 
+#### Scenario: Load switching inside the window
+
+- **WHEN** a load switches on or off inside the accumulation window, so the energy-derived apparent power lies between `voltage x IRMS` at the start and at the end of the window
+- **THEN** the reading is accepted and published unchanged
+
+#### Scenario: Start of the window unknown
+
+- **WHEN** no valid `IRMS` was read at the start of the window, or the mux switched too late for it to belong to the channel being read
+- **THEN** the energy-derived apparent power is compared against the end of the window only
+
 ### Requirement: Discard isolated glitches rather than substitute
 
 When the witness check fails, the system SHALL discard the single affected reading and SHALL NOT substitute a computed value, hold the previous value, or zero the reading. This applies to isolated single-sample glitches only and does not reintroduce discarding of sustained readings.
@@ -72,6 +82,20 @@ When the witness check fails, the system SHALL discard the single affected readi
 
 - **WHEN** the witness check rejects one reading for a channel
 - **THEN** no value is published for that channel this cycle and the next cycle proceeds normally
+
+### Requirement: Witness discards alone do not restart the device
+
+Readings discarded by the witness check prove that the ADE7953 answers over SPI. The system SHALL NOT restart the device because of them while other readings are being accepted, and SHALL report them instead with a rate-limited warning that gives their number, the time span, the accepted readings and the breakdown by cause. The system SHALL still restart when no reading at all is accepted, or when the failures from the other causes alone reach the restart threshold.
+
+#### Scenario: Many witness discards with other readings accepted
+
+- **WHEN** the failure count reaches the restart threshold, readings were accepted in the same period and the failures from other causes are below the threshold
+- **THEN** the device keeps running and logs the breakdown, at most once per hour
+
+#### Scenario: No reading accepted
+
+- **WHEN** the failure count reaches the restart threshold and no reading was accepted in the same period
+- **THEN** the device logs the breakdown and restarts
 
 ### Requirement: Witness tolerance calibrated from device data
 
