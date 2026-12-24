@@ -5,7 +5,6 @@
 
 #include <AdvancedLogger.h>
 #include <Arduino.h>
-#include <ArduinoJson.h>
 #include <Preferences.h>
 
 #include "constants.h"
@@ -66,9 +65,6 @@ namespace CustomTime {
     // The cloud's clock, from a response that took roundTripMillis since its request. It outranks
     // NTP (see ClockTrust). Safe from any task: applied at the next isTimeSynched().
     void onCloudTime(uint64_t unixSeconds, uint32_t roundTripMillis);
-
-    // Where the clock comes from and what was last refused, for the info shadow
-    void statusToJson(JsonObject json);
 
     // Forces the next sync check to run immediately. Called on interface failover:
     // the gateway-derived NTP server belongs to the old interface until then.

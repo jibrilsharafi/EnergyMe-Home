@@ -28,7 +28,7 @@ A round SHALL go on to two public NTP servers - `pool.ntp.org` (hostname), then 
 ### Requirement: Clock verification
 The clock SHALL count as verified by NTP when two different NTP sources agree within 10 seconds, and as verified by the cloud when it agrees with, or was set from, the cloud time. A verification SHALL lapse 24 hours after the last agreement with a source other than the one the clock was last set from; a cloud verification is renewed only by the cloud. A clock kept across a soft reset, or set manually, SHALL NOT count as verified, nor as one of the two sources.
 
-An NTP answer more than 10 seconds off the clock SHALL NOT step a clock verified by the cloud, and SHALL step a clock verified by NTP only when a different NTP source agrees with that answer. While the clock is not verified, any answer that passes the time floor SHALL set it, except that the gateway alone SHALL NOT step a clock that a public server set or agreed with in the last 24 hours. Every refused answer SHALL make the round ask the next source; the WARNING for refused answers is limited to one per 24 hours. A round that ends with two unverified sources in disagreement SHALL be repeated after 60 seconds, at most 5 times in a row.
+An NTP answer more than 10 seconds off the clock SHALL NOT step a clock verified by the cloud, and SHALL step a clock verified by NTP only when a different NTP source agrees with that answer. While the clock is not verified, any answer that passes the time floor SHALL set it, except that the gateway alone SHALL NOT step a clock that a public server set or agreed with in the last 24 hours. Every refused answer SHALL make the round ask the next source; the WARNING for a refused answer SHALL name the source and how far off it was, and is limited to one per 24 hours. A round that ends with two unverified sources in disagreement SHALL be repeated after 60 seconds, at most 5 times in a row.
 
 #### Scenario: One wrong answer from an otherwise good source
 - **WHEN** the clock is verified and one NTP answer is 34 minutes ahead
@@ -61,15 +61,8 @@ While connected to AWS IoT the device SHALL compare its clock with the server ti
 - **WHEN** a clock check response lists a queued or in-progress job
 - **THEN** the device does not request or start that job because of it
 
-### Requirement: Clock diagnostics in the info shadow
-The `info` shadow SHALL report a read-only `clock` object: `source` (which source last set the clock), `verified_by` (`none`, `ntp` or `cloud`), `cloud_skew_s` (clock minus cloud time at the last check, before any correction) and `last_refused` (source, `skew_s` and `unix` time of the last refused answer). It SHALL be reported again when the verification or the skew changes, when the clock is stepped, and with the WARNING for a refused answer.
-
-#### Scenario: Which server is wrong can be read remotely
-- **WHEN** the gateway answered 34 minutes ahead and was refused
-- **THEN** the `info` shadow shows `last_refused` with source `gateway` and a `skew_s` of about 2040
-
 ### Requirement: No configuration surface
-NTP server selection SHALL NOT be exposed as user-configurable state anywhere - no NVS persistence, no REST endpoint, no web UI field, and no writable AWS IoT device shadow field. The only related reported state is the read-only `clock` object of the `info` shadow.
+NTP server selection SHALL NOT be exposed as user-configurable state anywhere - no NVS persistence, no REST endpoint, no web UI field, and no AWS IoT device shadow field (writable or reported).
 
 #### Scenario: No REST endpoint exists for NTP servers
 - **WHEN** a client queries the device's REST API for NTP server configuration
@@ -77,7 +70,7 @@ NTP server selection SHALL NOT be exposed as user-configurable state anywhere - 
 
 #### Scenario: No shadow delta can alter NTP behaviour
 - **WHEN** an AWS IoT shadow delta is applied for any registered shadow
-- **THEN** it SHALL NOT change NTP server selection, since no writable shadow field exists for it
+- **THEN** it SHALL NOT change NTP server selection, since no shadow field exists for it
 
 ### Requirement: Time floor
 The device SHALL NOT let an NTP or cloud answer step the clock when it is more than 60 seconds earlier than the time floor, or when it carries an all-zero transmit timestamp (RFC 4330; lwIP decodes it as 2036-02-07T06:28:16Z) or a time outside the valid range (2001-09-09 to 2100-01-01; lwIP decodes answers up to 2104), whatever the floor. The floor at boot SHALL be the later of the firmware's source commit time (build floor) and the floor persisted in NVS; with neither, no floor applies. An answer that sets the clock SHALL raise the floor to the time it carries, but never above a ceiling of the boot floor plus the uptime. A raised floor SHALL be persisted by the energy save task within its save interval; while the meter has failed to start (no energy save task) it is not persisted, and the next boot starts from the last persisted floor. A manual time set SHALL only lower the floor, never raise it, and SHALL keep the ceiling at or below the time set. A factory reset SHALL clear the persisted floor.

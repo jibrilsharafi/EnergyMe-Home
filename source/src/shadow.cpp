@@ -12,7 +12,6 @@
 #include "awsconfig.h"
 #include "collector.h"
 #include "custometh.h"
-#include "customtime.h"
 #include "customwifi.h"
 #include "factory_keys.h"
 #include "gateway.h"
@@ -554,7 +553,6 @@ static void _reportInfo(JsonDocument& doc) {
     rep["manufacturing_unix"] = mfgTs;
 
     Gateway::statusToJson(rep["gateway"].to<JsonObject>());
-    CustomTime::statusToJson(rep["clock"].to<JsonObject>());
 }
 
 // ============================================================================

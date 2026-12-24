@@ -10,7 +10,6 @@
 #include "clock_trust.h"
 #include "customnet.h"
 #include "duration_format.h"
-#include "shadow.h"
 #include "time_floor.h"
 #include "unix_time.h"
 
@@ -67,19 +66,6 @@ namespace CustomTime {
     static uint64_t _lastQueryMillis = 0;
     static uint8_t _disputeRetries = 0; // early rounds since the sources last agreed
     static uint64_t _lastRefusalWarningMillis = 0; // 0: never warned
-
-    // What the info shadow reports, copied out so that the MQTT task never reads _trust
-    struct ClockStatus {
-        ClockTrust::Source source;
-        ClockTrust::Verification verification;
-        bool cloudSkewKnown;
-        int32_t cloudSkewSeconds; // clock minus cloud time at the last check, before any correction
-        ClockTrust::Source refusedSource; // NONE: no answer refused in this boot
-        int32_t refusedSkewSeconds;
-        uint64_t refusedAtUnix;
-    };
-    static portMUX_TYPE _statusMux = portMUX_INITIALIZER_UNLOCKED;
-    static ClockStatus _status = {};
 
     static uint32_t _uptimeSeconds() {
         return static_cast<uint32_t>(esp_timer_get_time() / 1000000LL);
@@ -423,13 +409,6 @@ namespace CustomTime {
         return settimeofday(&tv, NULL) == 0;
     }
 
-    static void _updateStatus(ClockTrust::Verification verification) {
-        portENTER_CRITICAL(&_statusMux);
-        _status.source = _trust.clockSource;
-        _status.verification = verification;
-        portEXIT_CRITICAL(&_statusMux);
-    }
-
     // Decides on one answer and sets the clock. Returns true when no other source is needed.
     static bool _handleAnswer(ClockTrust::Source source, const TimeAnswer& answer) {
         uint32_t floorSeconds = _floorSeconds.load();
@@ -462,30 +441,11 @@ namespace CustomTime {
 
         if (decision.settled) _disputeRetries = 0;
 
-        // Against what was last reported, so a verification that lapsed in between shows too
-        bool report = verification != _status.verification;
-        _updateStatus(verification);
-        uint64_t nowUnix = getUnixTime();
-        portENTER_CRITICAL(&_statusMux);
-        if (source == ClockTrust::Source::CLOUD && clockValid) {
-            // Also when the skew is gone, so the shadow does not keep showing a corrected one
-            report |= !ClockTrust::agree(_status.cloudSkewSeconds * 1000000LL, -stepSeconds * 1000000LL);
-            _status.cloudSkewKnown = true;
-            _status.cloudSkewSeconds = (int32_t)-stepSeconds;
-        }
-        if (refused) {
-            _status.refusedSource = source;
-            _status.refusedSkewSeconds = (int32_t)stepSeconds;
-            _status.refusedAtUnix = nowUnix;
-        }
-        portEXIT_CRITICAL(&_statusMux);
-
         const char* name = ClockTrust::sourceName(source);
         if (refused) {
             if (_isWarningDue(_lastRefusalWarningMillis, TIME_REFUSAL_WARNING_INTERVAL)) {
                 LOG_WARNING("Ignored the time from %s: %+lld s from the current clock (set by %s, verified by %s)", name,
                             stepSeconds, ClockTrust::sourceName(_trust.clockSource), ClockTrust::verificationName(verification));
-                report = true;
             } else {
                 LOG_DEBUG("Ignored the time from %s: %+lld s from the current clock", name, stepSeconds);
             }
@@ -496,27 +456,9 @@ namespace CustomTime {
             } else {
                 LOG_WARNING("Clock stepped by %+lld s: set by %s, was set by %s", stepSeconds, name,
                             ClockTrust::sourceName(previousSource));
-                report = true;
             }
         }
-        if (report) Shadow::requestReport("info");
         return decision.settled;
-    }
-
-    void statusToJson(JsonObject json) {
-        portENTER_CRITICAL(&_statusMux);
-        ClockStatus status = _status;
-        portEXIT_CRITICAL(&_statusMux);
-
-        json["source"] = ClockTrust::sourceName(status.source);
-        json["verified_by"] = ClockTrust::verificationName(status.verification);
-        if (status.cloudSkewKnown) json["cloud_skew_s"] = status.cloudSkewSeconds;
-        if (status.refusedSource != ClockTrust::Source::NONE) {
-            JsonObject refused = json["last_refused"].to<JsonObject>();
-            refused["source"] = ClockTrust::sourceName(status.refusedSource);
-            refused["skew_s"] = status.refusedSkewSeconds;
-            refused["unix"] = status.refusedAtUnix;
-        }
     }
 
     // Never waits: this runs on caller tasks, including async_tcp, which is on the 5 s task
@@ -531,11 +473,7 @@ namespace CustomTime {
         if (holder != 0 && claim - holder < TIME_SYNC_CLAIM_TIMEOUT_SECONDS) return;
         if (!_syncClaimedAt.compare_exchange_strong(holder, claim)) return;
 
-        if (_manualSetPending.exchange(false)) {
-            ClockTrust::onManualSet(_trust);
-            _updateStatus(ClockTrust::Verification::NONE);
-            Shadow::requestReport("info");
-        }
+        if (_manualSetPending.exchange(false)) ClockTrust::onManualSet(_trust);
 
         uint64_t currentTime = millis64();
         bool askNext = currentTime - _lastQueryMillis >= (uint64_t)NTP_ANSWER_TIMEOUT;
