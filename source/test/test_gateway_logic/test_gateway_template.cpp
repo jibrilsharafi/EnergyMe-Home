@@ -335,8 +335,7 @@ void test_template_resolver_failed(void) {
     // Without its own reason the failure still refuses the request
     FailingResolver plain{nullptr};
     Resolver chain2[] = {{failingResolve, &plain}};
-    r = {};
-    ExpandStatus s = expand("${secret:t}", chain2, 1, &r);
+    ExpandStatus s = expandFresh("${secret:t}", chain2, 1);
     TEST_ASSERT_TRUE(s == ExpandStatus::RESOLVER_FAILED || s == ExpandStatus::BAD_TEMPLATE);
 }
 
