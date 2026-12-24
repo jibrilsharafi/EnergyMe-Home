@@ -285,7 +285,7 @@ namespace Mqtt
     
     // Public methods for pushing data to queues
     void pushLog(const LogEntry& entry);
-    void releaseHeldLogs(); // before a restart: repeated lines still held go out with the next log line
+    void releaseHeldLogs(); // before a restart: the lines still held go out with the next log line
     void pushMeter(const PayloadMeter& payload);
     void discardQueuedMeterData(); // drops meter points queued while cloud services were held during setup
     void pushGrid(const PayloadGridPoint& point);
