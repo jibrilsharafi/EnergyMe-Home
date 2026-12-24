@@ -244,10 +244,11 @@
 // Validate values
 #define VALIDATE_VOLTAGE_MIN 50.0f
 #define VALIDATE_VOLTAGE_MAX 300.0f
-#define VALIDATE_CURRENT_MIN -300.0f
-#define VALIDATE_CURRENT_MAX 300.0f
-#define VALIDATE_POWER_MIN -100000.0f
-#define VALIDATE_POWER_MAX 100000.0f
+// Only impossible values: large sites really reach hundreds of amperes and of kilowatts
+#define VALIDATE_CURRENT_MIN -10000.0f // Same as the largest CT rating
+#define VALIDATE_CURRENT_MAX 10000.0f
+#define VALIDATE_POWER_MIN -10000000.0f
+#define VALIDATE_POWER_MAX 10000000.0f
 #define VALIDATE_POWER_FACTOR_MIN -1.0f
 #define VALIDATE_POWER_FACTOR_MAX 1.0f
 #define VALIDATE_GRID_FREQUENCY_MIN 45.0f
