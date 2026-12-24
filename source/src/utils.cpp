@@ -698,6 +698,7 @@ static void _startFailsafeTimer(uint32_t timeoutMs) {
 static void _restartTask(void* parameter) {
     bool factoryReset = (bool)(uintptr_t)parameter;
 
+    Mqtt::releaseHeldLogs();
     LOG_DEBUG("Restart task started%s", factoryReset ? " (factory reset)" : "");
 
     // 1. Visual indicator
