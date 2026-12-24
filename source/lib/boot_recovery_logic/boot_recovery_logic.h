@@ -20,9 +20,9 @@ enum class Stage : uint8_t {
 };
 
 enum class ResetKind : uint8_t {
-    Neutral,  // power-on, USB, JTAG, reset pin: says nothing about the last boot
+    Neutral,  // power-on, brownout, USB, JTAG, reset pin: says nothing about the last boot
     Software, // ESP.restart() / esp_restart()
-    Fault,    // panic, watchdogs, brownout, anything unknown
+    Fault,    // panic, watchdogs, anything unknown
 };
 
 enum class Action : uint8_t {
