@@ -117,7 +117,8 @@ namespace Ade7953
     // Operational flags
     static bool _hasConfigurationChanged = false; // Flag to track if configuration has changed (needed since we will get an interrupt for CRC change)
     static bool _hasToSkipReading = true; // Flag to skip the first reading on Channel B after a mux switch so the contaminated (transition-spanning) window is discarded
-    static uint64_t _muxSwitchMillis = 0;
+    static uint64_t _muxSwitchMillis = 0; // End of the CYCEND handling that switched the mux
+    static volatile uint8_t _windowsToIgnore = 0; // Windows that may still have the length of the previous sample time
 
     // Synchronization primitives
     static SemaphoreHandle_t _spiMutex = NULL; // To handle single SPI operations
@@ -763,6 +764,8 @@ namespace Ade7953
             return false;
         }
 
+        // The chip ends the running window with the old length, and one more may end before LINECYC is written
+        _windowsToIgnore = 2;
         _sampleTime = sampleTime;
         _updateSampleTime();
         _saveSampleTimeToPreferences();
@@ -2120,6 +2123,7 @@ namespace Ade7953
         // never a second read).
         int32_t statusA = readRegister(RSTIRQSTATA_32, BIT_32, false);
         // No need to read for channel B (only channel A has the relevant information for use)
+        if (_isFailedRead(statusA)) return; // Already logged. As a bit mask it would be a CYCEND and a blackout
 
         // ZXV first: PERIOD is overwritten every cycle, the energy registers are not
         if (statusA & (1 << IRQSTATA_ZXV_BIT)) {
@@ -2198,6 +2202,13 @@ namespace Ade7953
         LOG_VERBOSE("Line cycle end detected on Channel A");
         statistics.ade7953TotalHandledInterrupts++;
 
+        if (_windowsToIgnore > 0) {
+            _windowsToIgnore = _windowsToIgnore - 1;
+            _hasToSkipReading = true;
+            return;
+        }
+
+        bool isMuxSwitched = false;
         if (_hasToSkipReading) {
             // First window after a mux switch: it spans the channel transition, so it is
             // contaminated. We simply skip it - the next CYCEND overwrites the register with a
@@ -2253,7 +2264,7 @@ namespace Ade7953
                 // For channels 1+, look up the physical mux channel via muxChannelMap
                 // (logical index _currentChannel - 1 → physical Y-channel on the 74HC4067).
                 if (_currentChannel != INVALID_CHANNEL) Multiplexer::setChannel(globalHwProfile->muxChannelMap[_currentChannel - 1]);
-                _muxSwitchMillis = millis64();
+                isMuxSwitched = true;
             } else {
                 LOG_DEBUG("OTA in progress, skipping channel switching to avoid timing issues");
             }
@@ -2276,6 +2287,9 @@ namespace Ade7953
         
         // Always process channel 0 as it is on a separate ADE7953 channel
         _processChannelReading(0, linecycUnix);
+
+        // Taken last, so a CYCEND that came meanwhile always finds a recent switch
+        if (isMuxSwitched) _muxSwitchMillis = millis64();
 
         // Setup phase check: closes its minutes on the monotonic clock (setup must not wait for NTP)
         SetupCheck::onTick(millis64());

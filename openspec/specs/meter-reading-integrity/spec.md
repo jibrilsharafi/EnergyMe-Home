@@ -24,7 +24,7 @@ The system SHALL read the ADE7953 active, reactive, and apparent energy register
 
 ### Requirement: Contaminated post-switch window discarded by skipping, not by reset
 
-After a multiplexer channel switch, the system SHALL discard the contaminated accumulation window by skipping one line-cycle window rather than by issuing a reset read. The next `CYCEND` overwrites the register with a clean full window on the settled channel, which is the window that is read and published.
+After a multiplexer channel switch, the system SHALL discard the contaminated accumulation window by skipping at least one line-cycle window rather than by issuing a reset read. The next `CYCEND` overwrites the register with a clean full window on the settled channel, which is the window that is read and published.
 
 #### Scenario: Reading after a mux switch
 
@@ -47,7 +47,7 @@ Because published readings can repeat within a window once reads are non-destruc
 
 ### Requirement: Load changes inside a window are published
 
-The energy registers average the whole accumulation window while `IRMS` follows the load within a fraction of it, so the two disagree whenever a load switches inside the window. The system SHALL NOT discard a reading because its energy-derived apparent power differs from `voltage x IRMS`. A reading SHALL be discarded only when it could not be read or falls outside the physical limits of the hardware.
+The energy registers average the whole accumulation window while `IRMS` follows the load within a fraction of it, so the two disagree whenever a load switches inside the window. The system SHALL NOT discard a reading because its energy-derived apparent power differs from `voltage x IRMS`. Only a reading that could not be read, or that falls outside the physical limits of the hardware, is invalid.
 
 #### Scenario: Load switching off inside the window
 
@@ -58,6 +58,11 @@ The energy registers average the whole accumulation window while `IRMS` follows 
 
 - **WHEN** one of the registers of a reading cannot be read or verified over SPI
 - **THEN** the whole reading is discarded, and the channel does not publish zero
+
+#### Scenario: Sample time changed
+
+- **WHEN** the sample time changes while a window is running
+- **THEN** the windows that may still have the previous length are ignored, on every channel
 
 ### Requirement: Every channel is rotated from the device voltage phase into its own line
 Every channel is integrated against the single voltage input V1, which sits on the device voltage phase (`voltage-phase` capability). For each channel k with a phase in 1..3, channel 0 included, the system SHALL turn the latched active/reactive energy pair into the channel's own line by `R_k = angle(phase_k) - angle(voltagePhase) + 180 * reverse_k` degrees, with `angle(PHASE_1) = 0`, `angle(PHASE_2) = -120` and `angle(PHASE_3) = +120` (IEC positive sequence), so that `S_k = e^{j R_k} * (P1 + j Q1)`. The base SHALL be the device voltage phase, never channel 0's phase. A split-phase 240 V channel SHALL take `R_k = 180 * reverse_k` and its 2x voltage multiplier only. Apparent energy and current SHALL NOT be rotated. A channel whose phase is 1..3 and differs from the voltage phase is off-phase, channel 0 included, and SHALL get the IRMS no-load gate of off-phase channels. One reading SHALL use a single voltage phase value for its whole computation.

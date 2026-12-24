@@ -35,7 +35,7 @@ The channel page's phase preview does not prevent it: it ranks candidate phases 
 
 - **Firmware**:
   - `source/lib/phase_utils/` (new pure solver, host-tested);
-  - `source/include/ade7953.h` and `source/src/ade7953.cpp` (check window, line detection, evidence tap after the RMS witness, minute evaluation, detector hold, atomic line apply, V1 unscaled, energy reset);
+  - `source/include/ade7953.h` and `source/src/ade7953.cpp` (check window, line detection, evidence tap after the powers are computed, minute evaluation, detector hold, atomic line apply, V1 unscaled, energy reset);
   - `source/src/customserver.cpp` (endpoints, the `/` setup twin, setup flag);
   - `source/src/mqtt.cpp` (default without write-back, held until setup completes);
   - `source/html/` (setup page; channel page; configuration page link), `source/css/tooltip.css`;
