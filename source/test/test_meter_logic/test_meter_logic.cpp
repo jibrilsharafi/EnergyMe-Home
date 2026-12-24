@@ -1222,6 +1222,29 @@ void test_witness_nan_never_rejects(void) {
     TEST_ASSERT_FALSE(apparentWitnessDiverges(3900.0f, NAN, WITNESS_TOL, WITNESS_FLOOR));
 }
 
+void test_witness_load_switching_inside_window_keeps(void) {
+    // Field capture: a 1.35 kVA load going off 25, 106 and 135 ms before the window ends
+    TEST_ASSERT_TRUE(apparentWitnessDiverges(1330.3f, 565.5f, WITNESS_TOL, WITNESS_FLOOR));
+    TEST_ASSERT_FALSE(apparentWitnessDiverges(1330.3f, 565.5f, WITNESS_TOL, WITNESS_FLOOR, 1503.7f));
+    TEST_ASSERT_FALSE(apparentWitnessDiverges(786.5f, 173.1f, WITNESS_TOL, WITNESS_FLOOR, 1497.3f));
+    TEST_ASSERT_FALSE(apparentWitnessDiverges(588.7f, 160.5f, WITNESS_TOL, WITNESS_FLOOR, 1497.7f));
+    // Same load coming on near the end of the window
+    TEST_ASSERT_TRUE(apparentWitnessDiverges(300.0f, 1450.0f, WITNESS_TOL, WITNESS_FLOOR));
+    TEST_ASSERT_FALSE(apparentWitnessDiverges(300.0f, 1450.0f, WITNESS_TOL, WITNESS_FLOOR, 152.0f));
+}
+
+void test_witness_steady_load_still_discards_bad_energy(void) {
+    TEST_ASSERT_TRUE(apparentWitnessDiverges(0.0f, 3900.0f, WITNESS_TOL, WITNESS_FLOOR, 3900.0f));
+    TEST_ASSERT_TRUE(apparentWitnessDiverges(7800.0f, 3900.0f, WITNESS_TOL, WITNESS_FLOOR, 3850.0f));
+    // Beyond both ends of a real switch
+    TEST_ASSERT_TRUE(apparentWitnessDiverges(3000.0f, 160.0f, WITNESS_TOL, WITNESS_FLOOR, 1497.0f));
+}
+
+void test_witness_unknown_start_compares_the_end_only(void) {
+    TEST_ASSERT_TRUE(apparentWitnessDiverges(1330.3f, 565.5f, WITNESS_TOL, WITNESS_FLOOR, NAN));
+    TEST_ASSERT_FALSE(apparentWitnessDiverges(3850.0f, 3900.0f, WITNESS_TOL, WITNESS_FLOOR, NAN));
+}
+
 // ============================================================================
 // hasUnhandledIrqBits
 // ============================================================================
@@ -1467,6 +1490,9 @@ int main(int, char **) {
     RUN_TEST(test_witness_genuine_transient_moves_together_keeps);
     RUN_TEST(test_witness_near_zero_current_no_false_trip);
     RUN_TEST(test_witness_nan_never_rejects);
+    RUN_TEST(test_witness_load_switching_inside_window_keeps);
+    RUN_TEST(test_witness_steady_load_still_discards_bad_energy);
+    RUN_TEST(test_witness_unknown_start_compares_the_end_only);
 
     RUN_TEST(test_unhandled_irq_all_recognized_bits_is_false);
     RUN_TEST(test_unhandled_irq_recognized_plus_unrecognized_is_true);

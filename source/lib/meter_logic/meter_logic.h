@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include "channel_types.h"
 
@@ -122,8 +123,15 @@ float energyIncrementWh(float power, uint64_t deltaMillis);
 // meaningful current to compare against (sRms at or below rmsFloor) or when either
 // input is NaN - the witness only rejects a positive disagreement, it never invents
 // one. rmsFloor guards the near-zero region where the ratio is meaningless.
+//
+// The energy is an average over the whole window, IRMS follows the load with a ~20 ms
+// time constant. When a load switches inside the window the two disagree although both
+// are right, so the energy may lie anywhere between the RMS at the start and at the end
+// of the window. sApparentFromRmsStart is NaN when the start is unknown: only the end
+// is compared then.
 bool apparentWitnessDiverges(float sApparentFromEnergy, float sApparentFromRms,
-                             float maxDivergence, float rmsFloor);
+                             float maxDivergence, float rmsFloor,
+                             float sApparentFromRmsStart = NAN);
 
 // ============================================================================
 // WDRR weighting
