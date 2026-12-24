@@ -161,9 +161,9 @@ namespace Mqtt
 
     // Task variables
     static TaskHandle_t _taskHandle = nullptr;
-    static bool _lastLoopToPublishData = false;
     static bool _lastPacketWasTunnel = false; // set by the RX callback's tunnel branch
     static bool _taskShouldRun = false;
+    static uint64_t _lastDataDeadlineMs = 0; // Set by stop() before a restart; 0 when the task stops for good (cloud switched off)
 
     // AWS IoT Jobs OTA task (global to ensure they work and do not get dereferenced)
     static char *_otaCurrentUrl = nullptr;  // URL_BUFFER_SIZE - allocated in PSRAM
@@ -362,7 +362,7 @@ namespace Mqtt
     static bool _publishJsonStreaming(JsonDocument &jsonDocument, const char* topic, bool retain = false);
 
     // Queue processing and streaming
-    static void _processLogQueue();
+    static void _processLogQueue(uint32_t budgetMs);
     static bool _publishMeterStreaming();
     static bool _publishMeterJson();
     static bool _publishOtaJobsRequestJson();
@@ -375,6 +375,7 @@ namespace Mqtt
     // Connection handling
     static void _handleConnecting();
     static void _handleConnectedState();
+    static void _publishLastData();
 
     // Utilities
     static const char* _getMqttStateReason(int32_t state);
@@ -473,6 +474,7 @@ namespace Mqtt
     void stop()
     {
         LOG_DEBUG("Stopping MQTT client...");
+        _lastDataDeadlineMs = millis64() + MQTT_STOP_PUBLISH_BUDGET_MS;
         _stopTask();
         
         // Queues and the config mutex are kept: other tasks (pushLog from any LOG_*, web handlers
@@ -1193,7 +1195,6 @@ namespace Mqtt
         LOG_DEBUG("MQTT task started");
         
         _taskShouldRun = true;
-        _lastLoopToPublishData = false;
 
         while (_taskShouldRun)
         {
@@ -1216,30 +1217,18 @@ namespace Mqtt
             _checkOfflineEnergyCapture(connectedNow);
             _checkCloudOutageRestart(linkUp, connectedNow);
 
-            // If we receive a signal to stop the task, we try to publish all the data and flushing the queues so we avoid losing data
-            if (_lastLoopToPublishData) {
-                _lastLoopToPublishData = false;
-                _taskShouldRun = false;
-            } else {
-                // Wake early on notification (e.g. pushAlarm's requestImmediatePublish)
-                // instead of waiting the full interval. Only the shutdown bit takes
-                // the flush-and-stop branch below.
-                uint32_t notifiedBits = 0;
-                // 10 ms while a tunnel session is open, so frames do not wait a full interval.
-                xTaskNotifyWait(0, ULONG_MAX, &notifiedBits,
-                                pdMS_TO_TICKS(Tunnel::isActive() ? MQTT_LOOP_INTERVAL_TUNNEL : MQTT_LOOP_INTERVAL));
+            // Wake early on notification (e.g. pushAlarm's requestImmediatePublish)
+            // instead of waiting the full interval. Only the shutdown bit stops the task.
+            uint32_t notifiedBits = 0;
+            // 10 ms while a tunnel session is open, so frames do not wait a full interval.
+            xTaskNotifyWait(0, ULONG_MAX, &notifiedBits,
+                            pdMS_TO_TICKS(Tunnel::isActive() ? MQTT_LOOP_INTERVAL_TUNNEL : MQTT_LOOP_INTERVAL));
 
-                if (notifiedBits & TASK_NOTIFY_SHUTDOWN_BIT) {
-                    _lastLoopToPublishData = true;
-                    _publishMqtt.meter = true;
-                    _publishMqtt.systemDynamic = true;
-                    _publishMqtt.statistics = true;
-                    break;
-                }
-            }
+            if (notifiedBits & TASK_NOTIFY_SHUTDOWN_BIT) _taskShouldRun = false;
         }
 
-        _flushHeldCapture(); // An unconfirmed live minute must survive the restart
+        _flushHeldCapture(); // An unconfirmed live minute must survive the restart, so before anything that can block
+        if (_lastDataDeadlineMs > 0) _publishLastData();
         _clientMqtt.disconnect();
         _lastConnectedState = false;
         Tunnel::setCloudConnected(false); // cloud services off: the tunnel's reconnect grace starts now
@@ -3577,18 +3566,17 @@ namespace Mqtt
     // Queue processing and streaming
     // ==============================
 
-    static void _processLogQueue()
+    static void _processLogQueue(uint32_t budgetMs)
     {
         if (!_initializeLogQueue()) return;
 
         // Time-budgeted per pass: after an outage the backlog is drained over several loops instead of
         // blocking the task in one long burst of TLS writes, so the other publishes get their turn.
-        // The last pass before a restart has no budget: the newest lines (the restart reason) are at the tail.
         const uint64_t startMs = millis64();
         LogEntry entry;
         uint32_t loops = 0;
         while (loops < MAX_LOOP_ITERATIONS &&
-               (_lastLoopToPublishData || millis64() - startMs < MQTT_LOG_DRAIN_BUDGET_MS) &&
+               millis64() - startMs < budgetMs &&
                xQueueReceive(_logQueue, &entry, 0) == pdTRUE) { // Time to wait should be 0 so we don't block the publisher
             loops++;
             if (CustomNet::isFullyConnected() && _clientMqtt.connected()) {
@@ -3903,6 +3891,49 @@ namespace Mqtt
         }
     }
 
+    // True once the broker answers a ping written now, so it has read everything sent before it
+    static bool _waitForDelivery(uint32_t timeoutMs) {
+        PendingDelivery delivery;
+        _awaitDelivery(delivery);
+        while (delivery.active && millis64() - delivery.sentMillis < timeoutMs) {
+            DeliveryState state = _deliveryState(delivery);
+            if (state != DeliveryState::Pending) return state == DeliveryState::Confirmed;
+            if (!_clientMqtt.loop()) return false;
+            delay(MQTT_STOP_POLL_INTERVAL_MS);
+        }
+        return false;
+    }
+
+    // Sends what only lives in RAM before a restart. The deadline counts from the stop request:
+    // stopTaskGracefully() deletes the task after TASK_STOPPING_TIMEOUT, wherever it is.
+    static void _publishLastData() {
+        auto remainingMs = []() -> uint32_t {
+            uint64_t now = millis64();
+            return now < _lastDataDeadlineMs ? (uint32_t)(_lastDataDeadlineMs - now) : 0;
+        };
+        auto canSend = [&remainingMs]() { return remainingMs() > 0 && CustomNet::isFullyConnected() && _clientMqtt.connected(); };
+        if (_reconnectRequested || !canSend()) return;
+
+        // A link that died silently would block a write for longer than the task has left
+        if (!_waitForDelivery(min(remainingMs(), (uint32_t)MQTT_STOP_PING_TIMEOUT_MS))) {
+            LOG_DEBUG("Broker not answering, skipping the last publishes");
+            return;
+        }
+
+        _processAlarmQueue();
+        for (uint32_t loops = 0; loops < MAX_LOOP_ITERATIONS && canSend() && _sendPowerDataEnabled &&
+                                 _meterQueue && uxQueueMessagesWaiting(_meterQueue) > 0; loops++) {
+            _publishMeter(); // One message per call
+        }
+        if (canSend()) _publishGrid();
+        if (canSend()) _publishStatistics();
+        if (canSend()) _publishSystemDynamic();
+        uint32_t leftMs = remainingMs();
+        _processLogQueue(leftMs > MQTT_STOP_CONFIRM_RESERVE_MS ? leftMs - MQTT_STOP_CONFIRM_RESERVE_MS : 0);
+        bool delivered = _waitForDelivery(remainingMs());
+        LOG_DEBUG("Last publishes %s, %lu ms left", delivered ? "delivered" : "not confirmed", (unsigned long)remainingMs());
+    }
+
     static void _handleConnectedState() {
         if (_reconnectRequested) {
             _reconnectRequested = false;
@@ -3938,7 +3969,7 @@ namespace Mqtt
 
         // Process queues and publishing. Alarm goes first, ahead of routine logs.
         _processAlarmQueue();
-        _processLogQueue();
+        _processLogQueue(MQTT_LOG_DRAIN_BUDGET_MS);
         _checkIfPublishMeterNeeded();
         _checkIfPublishGridNeeded();
         _checkIfPublishEnergyNeeded();
