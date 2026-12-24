@@ -22,7 +22,6 @@
 #endif
 
 namespace CustomTime {
-    // Static variables to maintain state
     static std::atomic<bool> _begun{false};
     static std::atomic<bool> _clockWasValid{false}; // logs the first valid reading once; the state is the clock itself
     static std::atomic<uint32_t> _syncClaimedAt{0}; // uptime + 1 of the task doing the sync work; 0: free
@@ -86,13 +85,17 @@ namespace CustomTime {
         return static_cast<uint32_t>(esp_timer_get_time() / 1000000LL);
     }
 
-    static int64_t _clockOffsetMicros() {
-        struct timeval tv;
-        gettimeofday(&tv, NULL);
+    static int64_t _toOffsetMicros(const struct timeval& tv) {
         return (int64_t)tv.tv_sec * 1000000LL + (int64_t)tv.tv_usec - esp_timer_get_time();
     }
 
-    static bool _isClockValid();
+    static int64_t _clockOffsetMicros() {
+        struct timeval tv;
+        gettimeofday(&tv, NULL);
+        return _toOffsetMicros(tv);
+    }
+
+    static bool _isClockValid() { return isUnixTimeValid(getUnixTime(), false); }
     static void _checkAndSyncTime();
 
     static void _persistFloor(uint32_t floorSeconds) {
@@ -516,12 +519,6 @@ namespace CustomTime {
         }
     }
 
-    static bool _isClockValid() {
-        time_t now;
-        time(&now);
-        return isUnixTimeValid((uint64_t)now, false);
-    }
-
     // Never waits: this runs on caller tasks, including async_tcp, which is on the 5 s task
     // watchdog. _askNtp() only kicks SNTP; the answer lands asynchronously (sntp_sync_time)
     // and is handled on a later call.
@@ -550,25 +547,20 @@ namespace CustomTime {
             else askNext = true;
         }
 
-        // Either enough time has passed since last sync, or it failed or left the sources in
-        // disagreement and we retry earlier
         bool isTimeToSync = (currentTime - _lastSyncAttempt >= (uint64_t)TIME_SYNC_INTERVAL);
-        bool isDisputed = _disputeRetries < TIME_SYNC_MAX_DISPUTE_RETRIES && ClockTrust::isDisputed(_trust, _uptimeSeconds());
-        bool needToRetry = (!_isClockValid() || isDisputed) && (currentTime - _lastSyncAttempt >= (uint64_t)TIME_SYNC_RETRY_IF_NOT_SYNCHED);
+        bool retryDispute = _disputeRetries < TIME_SYNC_MAX_DISPUTE_RETRIES && ClockTrust::isDisputed(_trust, _uptimeSeconds());
+        bool needToRetry = (!_isClockValid() || retryDispute) && (currentTime - _lastSyncAttempt >= (uint64_t)TIME_SYNC_RETRY_IF_NOT_SYNCHED);
         bool startRound = isTimeToSync || needToRetry || _resyncRequested;
-        if (!startRound && !(askNext && _nextSourceIndex < NTP_SOURCE_COUNT)) {
-            _syncClaimedAt.store(0);
-            return;
-        }
+        bool askSource = startRound || (askNext && _nextSourceIndex < NTP_SOURCE_COUNT);
 
         // Link only, no internet probe: it blocked every caller for up to 3 s when the uplink was
         // down, and a gateway-only LAN can still answer NTP.
-        if (CustomNet::isFullyConnected(false)) {
+        if (askSource && CustomNet::isFullyConnected(false)) {
             if (startRound) {
                 _resyncRequested = false;
                 _lastSyncAttempt = currentTime;
                 _nextSourceIndex = 0;
-                if (isDisputed) _disputeRetries++;
+                if (retryDispute) _disputeRetries++;
             }
             _askNtp(NTP_SOURCES[_nextSourceIndex++]);
         }
@@ -580,6 +572,5 @@ namespace CustomTime {
 // the override), which steps the clock to whatever a server answers. Runs on the lwIP tcpip
 // thread (4 KB stack, core lock held): it only hands the answer over.
 extern "C" void sntp_sync_time(struct timeval *tv) {
-    int64_t unixMicros = (int64_t)tv->tv_sec * 1000000LL + (int64_t)tv->tv_usec;
-    CustomTime::_postAnswer(CustomTime::_ntpAnswer, (uint64_t)tv->tv_sec, unixMicros - esp_timer_get_time());
+    CustomTime::_postAnswer(CustomTime::_ntpAnswer, (uint64_t)tv->tv_sec, CustomTime::_toOffsetMicros(*tv));
 }

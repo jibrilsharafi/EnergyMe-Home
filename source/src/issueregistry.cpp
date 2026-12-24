@@ -387,8 +387,8 @@ namespace IssueRegistry
         _updateInstance(IssueLogic::Code::InfluxDbUploadFailing, ISSUE_GLOBAL_SCOPE, influxFailing, message);
 
         // --- ntp_not_synced (boot grace so a normal cold boot never alarms)
-        // Called on every tick, grace included: with the cloud and InfluxDB off, this is the only
-        // regular call, and the time answers are applied by it
+        // Called on every tick, grace included: with the cloud and InfluxDB off, this can be the
+        // only frequent call, and the time answers are applied by it
         bool timeSynched = CustomTime::isTimeSynched();
         bool ntpNotSynced = (millis64() > ISSUE_NTP_BOOT_GRACE_MS) && !timeSynched;
         _updateInstance(IssueLogic::Code::NtpNotSynced, ISSUE_GLOBAL_SCOPE, ntpNotSynced,

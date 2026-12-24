@@ -104,9 +104,9 @@ namespace Mqtt
 
     // Next grid publish deadline (unix seconds, wall-clock aligned); 0 = not yet scheduled
     static uint64_t _nextGridPublishUnixSecond = 0;
-    static uint64_t _nextCloudClockCheckMillis = 0; // 0: on connection
     // Next energy publish deadline (unix seconds, wall-clock aligned); 0 = not yet scheduled
     static uint64_t _nextEnergyPublishUnixSecond = 0;
+    static uint64_t _nextCloudClockCheckMillis = 0; // 0: due now
     // Boundary of the last energy snapshot that reached the broker
     static uint64_t _lastLiveEnergyBoundaryUnixSecond = 0;
 
@@ -2543,11 +2543,10 @@ namespace Mqtt
 
     // True when the message answers a clock check, which must not start the jobs it lists
     static bool _handleCloudClockResponse(JsonDocument &doc) {
-        const char* token = doc["clientToken"].as<const char*>();
-        const size_t prefixLength = sizeof(CLOUD_CLOCK_CHECK_TOKEN_PREFIX) - 1;
-        if (token == nullptr || strncmp(token, CLOUD_CLOCK_CHECK_TOKEN_PREFIX, prefixLength) != 0) return false;
+        const char* token = doc["clientToken"] | "";
+        if (!startsWith(token, CLOUD_CLOCK_CHECK_TOKEN_PREFIX)) return false;
 
-        uint64_t roundTrip = millis64() - strtoull(token + prefixLength, nullptr, 10);
+        uint64_t roundTrip = millis64() - strtoull(token + strlen(CLOUD_CLOCK_CHECK_TOKEN_PREFIX), nullptr, 10);
         if (roundTrip > CLOUD_CLOCK_CHECK_MAX_ROUND_TRIP) {
             LOG_DEBUG("Cloud clock check took %llu ms, too long to be used", roundTrip);
             return true;
