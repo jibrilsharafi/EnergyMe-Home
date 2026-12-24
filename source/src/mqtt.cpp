@@ -62,8 +62,8 @@ namespace Mqtt
     static uint8_t* _gridQueueStorage = nullptr;
     static uint8_t* _alarmQueueStorage = nullptr;
 
-    // Repeated cloud log lines. Touched only by pushLog(), so only by the AdvancedLogger task: no lock.
-    static LogCondenser::Slot _logCondenserSlots[LogCondenser::SLOT_COUNT] = {};
+    // Held cloud log lines. Touched only by pushLog(), so only by the AdvancedLogger task: no lock.
+    static LogCondenser::State _logCondenser;
     static LogEntry* _heldLogs = nullptr; // PSRAM, last held line of each slot
     static volatile bool _releaseHeldLogs = false; // Set by the restart task
 
@@ -234,9 +234,9 @@ namespace Mqtt
     static bool _initializeGridQueue();
     static bool _initializeAlarmQueue();
 
-    // Repeated log lines
+    // Held log lines
     static void _pushHeldLogs(uint64_t nowMs);
-    static bool _holdRepeatedLog(const LogEntry& entry);
+    static bool _holdLog(const LogEntry& entry);
     
     // Configuration management
     static void _loadConfigFromPreferences();
@@ -572,7 +572,7 @@ namespace Mqtt
     {
         if (!_initializeLogQueue()) return;
 
-        // Before the level filter: the frequent DEBUG lines are what closes the windows on time
+        // Before the level filter: the frequent DEBUG lines are what sends the summaries on time
         _pushHeldLogs(_releaseHeldLogs ? UINT64_MAX : entry.millis);
 
         // Fast log level filtering using precomputed minimum level
@@ -587,7 +587,7 @@ namespace Mqtt
             return; // Skip logs from MQTT publishing functions
         }
 
-        if (_holdRepeatedLog(entry)) return;
+        if (_holdLog(entry)) return;
 
         xQueueSend(_logQueue, &entry, pdMS_TO_TICKS(QUEUE_WAIT_TIMEOUT));
     }
@@ -813,7 +813,7 @@ namespace Mqtt
         }
 
         _heldLogs = (LogEntry*)ps_malloc(LogCondenser::SLOT_COUNT * sizeof(LogEntry));
-        if (_heldLogs == nullptr) Serial.println("[WARNING] No PSRAM to condense repeated MQTT logs, sending them all");
+        if (_heldLogs == nullptr) Serial.println("[WARNING] No PSRAM to condense MQTT logs, sending them all");
 
         Serial.printf("[DEBUG] MQTT log queue initialized with PSRAM buffer (%d bytes) | Free PSRAM: %d bytes\n", realQueueSize, heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
         isInitializing = false;
@@ -898,35 +898,38 @@ namespace Mqtt
         return true;
     }
 
-    // Repeated log lines
+    // Held log lines
     // ==================
 
-    // The condensed line is the last one held, with its own level, time and origin
+    // The summary is the last line held, with its own level, time and origin
     static void _pushHeldLogs(uint64_t nowMs)
     {
         for (size_t i = 0; i < LogCondenser::SLOT_COUNT; i++) {
-            if (uxQueueSpacesAvailable(_logQueue) == 0) return; // Keep holding: a failed send would lose the count
-            const uint32_t heldLines = LogCondenser::closeIfExpired(_logCondenserSlots[i], nowMs);
-            if (heldLines == 0) continue;
+            const bool hasRoom = uxQueueSpacesAvailable(_logQueue) > 0;
+            uint32_t heldLines = 0;
+            const int slot = LogCondenser::takeSummary(_logCondenser, nowMs, hasRoom, heldLines);
+            if (slot == LogCondenser::NOT_HELD) return;
 
-            LogEntry& held = _heldLogs[i];
-            LogCondenser::appendRepeatCount(held.message, sizeof(held.message), heldLines,
-                                            _logCondenserSlots[i].windowStartMs, held.millis);
+            LogEntry& held = _heldLogs[slot];
+            const LogCondenser::Slot& counts = _logCondenser.slots[slot];
+            LogCondenser::appendCount(held.message, sizeof(held.message), slot, heldLines, counts.heldSinceMs, counts.lastLineMs);
             xQueueSend(_logQueue, &held, pdMS_TO_TICKS(QUEUE_WAIT_TIMEOUT));
         }
     }
 
-    static bool _holdRepeatedLog(const LogEntry& entry)
+    static bool _holdLog(const LogEntry& entry)
     {
         if (_heldLogs == nullptr) return false;
         if (entry.level <= LogLevel::DEBUG) return false; // The cloud gets DEBUG only when someone is debugging: every line counts
 
         const uint64_t key = LogCondenser::lineKey((uint8_t)entry.level, entry.file, entry.function, entry.message);
-        const bool canSend = uxQueueSpacesAvailable(_logQueue) > 0;
-        const int slot = LogCondenser::countLine(_logCondenserSlots, key, entry.millis, canSend);
+        const bool hasRoom = uxQueueSpacesAvailable(_logQueue) > 0;
+        const int slot = LogCondenser::countLine(_logCondenser, key, entry.millis, hasRoom);
         if (slot == LogCondenser::NOT_HELD) return false;
 
-        _heldLogs[slot] = entry;
+        // Different lines share OTHERS_SLOT: an error must not be hidden by the info line after it
+        const bool isFirst = _logCondenser.slots[slot].held == 1;
+        if (slot != LogCondenser::OTHERS_SLOT || isFirst || entry.level >= _heldLogs[slot].level) _heldLogs[slot] = entry;
         return true;
     }
 

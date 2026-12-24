@@ -2,7 +2,9 @@
 // Copyright (C) 2025 Jibril Sharafi
 
 #include "log_condenser.h"
+#include "backoff_schedule.h"
 #include "duration_format.h"
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 
@@ -18,8 +20,17 @@ static bool isDigit(char c) { return c >= '0' && c <= '9'; }
 
 static uint64_t hashText(uint64_t hash, const char* text) {
     for (; *text != '\0'; text++) {
-        if (!isDigit(*text)) hash = hashByte(hash, (uint8_t)*text);
-        else if (!isDigit(text[1])) hash = hashByte(hash, '0'); // One mark per number, whatever its length
+        if (!isDigit(*text)) {
+            hash = hashByte(hash, (uint8_t)*text);
+            continue;
+        }
+        hash = hashByte(hash, '0'); // One mark per number, whatever its length
+        if (text[0] == '0' && text[1] == 'x') {
+            text++;
+            while (isxdigit((unsigned char)text[1])) text++;
+        } else {
+            while (isDigit(text[1])) text++;
+        }
     }
     return hashByte(hash, 0); // Terminator included, so "ab" + "c" differs from "a" + "bc"
 }
@@ -34,45 +45,70 @@ uint64_t lineKey(uint8_t level, const char* file, const char* function, const ch
     return hashText(hash, message);
 }
 
-int countLine(Slot (&slots)[SLOT_COUNT], uint64_t key, uint64_t nowMs, bool canSend) {
-    // A new line takes the slot with the fewest lines (a free one first), so that a crowd of
-    // one-off lines cannot push out the one that is repeating
-    Slot* target = nullptr;
-    bool tracked = false;
-    for (Slot& slot : slots) {
-        if (slot.key == key && slot.sent + slot.held > 0) {
-            target = &slot;
-            tracked = true;
+static bool spendCredit(State& state, uint64_t nowMs) {
+    const uint64_t missing = CREDIT_MAX_MS - state.creditMs;
+    const uint64_t earned = elapsedMs(state.creditUpdatedMs, nowMs);
+    state.creditMs += earned < missing ? earned : missing;
+    if (nowMs > state.creditUpdatedMs) state.creditUpdatedMs = nowMs;
+
+    if (state.creditMs < MESSAGE_COST_MS) return false;
+    state.creditMs -= MESSAGE_COST_MS;
+    return true;
+}
+
+int countLine(State& state, uint64_t key, uint64_t nowMs, bool hasRoom) {
+    Slot* const others = &state.slots[OTHERS_SLOT];
+    Slot* slot = others;
+    for (Slot* candidate = state.slots; candidate < others; candidate++) {
+        if (candidate->key == key) {
+            slot = candidate;
             break;
         }
-        if (slot.held == 0 && (target == nullptr || slot.sent < target->sent)) target = &slot;
+        // A new line takes the slot unused for longest, unless it still holds lines
+        if (candidate->held == 0 && (slot == others || candidate->lastLineMs < slot->lastLineMs)) slot = candidate;
     }
-    if (target == nullptr) return NOT_HELD;
-    if (!tracked) *target = {key, nowMs, 0, 0};
+    if (slot != others && slot->key != key) *slot = {key, nowMs, 0, 0, 0, 0};
 
-    if (canSend && target->sent < MAX_LINES_PER_WINDOW) {
-        target->sent++;
+    slot->lastLineMs = nowMs;
+    if (slot->sent < WHOLE_LINES && hasRoom && spendCredit(state, nowMs)) {
+        slot->sent++;
         return NOT_HELD;
     }
-    target->held++;
-    return (int)(target - slots);
+    if (slot->held == 0) slot->heldSinceMs = nowMs;
+    slot->held++;
+    return (int)(slot - state.slots);
 }
 
-uint32_t closeIfExpired(Slot& slot, uint64_t nowMs) {
-    if (elapsedMs(slot.windowStartMs, nowMs) < WINDOW_MS) return 0;
-    const uint32_t held = slot.held;
-    slot.sent = 0;
-    slot.held = 0;
-    return held;
+int takeSummary(State& state, uint64_t nowMs, bool hasRoom, uint32_t& heldLines) {
+    for (size_t i = 0; i < SLOT_COUNT; i++) {
+        const size_t index = (state.nextSummarySlot + i) % SLOT_COUNT;
+        Slot& slot = state.slots[index];
+        if (slot.held == 0) {
+            if (elapsedMs(slot.lastLineMs, nowMs) >= QUIET_MS) slot.sent = slot.summaries = 0;
+            continue;
+        }
+        const uint64_t period = BackoffSchedule::delayForAttempt(slot.summaries + 1, FIRST_SUMMARY_MS, LAST_SUMMARY_MS, SUMMARY_MULTIPLIER);
+        if (elapsedMs(slot.heldSinceMs, nowMs) < period) continue;
+        if (!hasRoom || !spendCredit(state, nowMs)) return NOT_HELD;
+
+        heldLines = slot.held;
+        slot.held = 0;
+        slot.summaries++;
+        state.nextSummarySlot = index + 1;
+        return (int)index;
+    }
+    return NOT_HELD;
 }
 
-void appendRepeatCount(char* message, size_t messageSize, uint32_t heldLines, uint64_t windowStartMs, uint64_t lastLineMs) {
+void appendCount(char* message, size_t messageSize, int slot, uint32_t heldLines, uint64_t heldSinceMs, uint64_t lastLineMs) {
     if (heldLines < 2) return;
 
     char duration[DURATION_FORMAT_BUFFER_SIZE];
-    DurationFormat::humanizeDuration(elapsedMs(windowStartMs, lastLineMs), duration, sizeof(duration));
-    char suffix[64];
-    size_t suffixLength = (size_t)snprintf(suffix, sizeof(suffix), " (repeated %lu more times in %s)", (unsigned long)heldLines, duration);
+    DurationFormat::humanizeDuration(elapsedMs(heldSinceMs, lastLineMs), duration, sizeof(duration));
+    char suffix[80];
+    const size_t suffixLength = (size_t)snprintf(
+        suffix, sizeof(suffix), slot == OTHERS_SLOT ? " (and %lu more lines of other kinds in %s)" : " (repeated %lu more times in %s)",
+        (unsigned long)(heldLines - 1), duration);
     if (suffixLength >= messageSize) return;
 
     size_t length = strlen(message);
