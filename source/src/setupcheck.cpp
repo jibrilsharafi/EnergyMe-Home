@@ -429,7 +429,7 @@ bool completeSetup(bool &firstSetup) {
         // The install starts from zero: bench tests and a wrong configuration during the
         // visit leave nothing behind. Before cloud services start, so the cloud never sees a drop.
         Ade7953::resetEnergyValues();
-        if (!globalCommunityMode) Mqtt::discardQueuedMeterData();  // queued while held, before the reset
+        if (!globalCommunityMode) Mqtt::discardQueuedMeasurements();  // queued while held, before the reset
         LOG_INFO("First setup completed: energy counters reset");
     } else {
         LOG_INFO("Setup completed again");

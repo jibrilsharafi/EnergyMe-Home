@@ -539,6 +539,9 @@ namespace Mqtt
         _cloudServicesEnabled = enabled;
         _saveCloudServicesEnabledToPreferences(enabled);
         if (!enabled) OfflineEnergy::clear();
+        // Cleared here, not refused at the push: this setting loads after the meter starts, so
+        // refusing there would lose the first readings of every boot
+        discardQueuedMeasurements();
 
         if (_cloudServicesEnabled && _certificatesLoaded && SetupCheck::isSetupDone()) _startTask();
         else if (_cloudServicesEnabled && !_certificatesLoaded) LOG_WARNING("Cannot start MQTT task: device certificates not loaded - reprovision required");
@@ -596,9 +599,9 @@ namespace Mqtt
 
     void releaseHeldLogs() { _releaseHeldLogs = true; }
 
-    void discardQueuedMeterData()
+    void discardQueuedMeasurements()
     {
-        if (_meterQueue != nullptr) xQueueReset(_meterQueue);
+        for (QueueHandle_t queue : {_meterQueue, _gridQueue, _alarmQueue}) if (queue != nullptr) xQueueReset(queue);
     }
 
     void pushMeter(const PayloadMeter& payload)
