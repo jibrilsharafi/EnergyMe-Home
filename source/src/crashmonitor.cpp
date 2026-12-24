@@ -87,7 +87,7 @@ namespace CrashMonitor
     RTC_NOINIT_ATTR bool _crashResetReasonValid = false;
 
     bool isLastResetDueToCrash() {
-        // Deliberate resets are not crashes. USB/JTAG matter on the native
+        // Deliberate and power-related resets are not crashes. USB/JTAG matter on the native
         // USB-Serial-JTAG: the host toggling DTR/RTS (serial monitor open/close,
         // esptool hard reset after flashing) resets the chip as ESP_RST_USB, and
         // counting those walked the crash ladder into rollback/factory reset.
@@ -98,6 +98,9 @@ namespace CrashMonitor
             case ESP_RST_EXT:       // reset pin
             case ESP_RST_USB:       // USB-Serial-JTAG host-initiated reset
             case ESP_RST_JTAG:      // debugger
+            // A sagging supply, typically the grid going away, not a firmware fault
+            case ESP_RST_BROWNOUT:
+            case ESP_RST_PWR_GLITCH:
                 return false;
             default:
                 // Unknown/new reasons fail safe as crashes
