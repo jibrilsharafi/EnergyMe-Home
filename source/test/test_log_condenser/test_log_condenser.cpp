@@ -147,9 +147,8 @@ void test_lines_are_held_from_the_first_when_there_is_no_room(void) {
     countLine(state, 42, 1, false);
     TEST_ASSERT_EQUAL_INT(NOT_HELD, count(42, 2)); // Room again: still within the lines to send
     uint32_t held = 0;
-    const uint64_t credit = state.creditMs;
-    TEST_ASSERT_EQUAL_INT(NOT_HELD, takeSummary(state, 10 * MINUTE, false, held));
-    TEST_ASSERT_EQUAL_UINT64(credit, state.creditMs); // What is not sent costs nothing
+    for (int i = 0; i < 2; i++) TEST_ASSERT_EQUAL_INT(NOT_HELD, takeSummary(state, 10 * MINUTE, false, held));
+    TEST_ASSERT_EQUAL_UINT64(CREDIT_MAX_MS - MESSAGE_COST_MS, state.creditMs); // Only the line sent cost something
     TEST_ASSERT_EQUAL_UINT32(2, takeDue(10 * MINUTE));
 }
 
