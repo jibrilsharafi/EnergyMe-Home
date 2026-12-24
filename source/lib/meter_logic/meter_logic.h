@@ -3,7 +3,6 @@
 
 #pragma once
 
-#include <cmath>
 #include <cstdint>
 #include "channel_types.h"
 
@@ -104,34 +103,6 @@ bool shouldClampNegative(float activePower, ChannelRole role);
 // the import/export split is the caller's (the energy register sign).
 // NaN power yields NaN.
 float energyIncrementWh(float power, uint64_t deltaMillis);
-
-// ============================================================================
-// RMS witness (energy-path integrity)
-// ============================================================================
-// True if a reading must be discarded because the apparent power
-// derived from the reset-on-read energy registers disagrees with the apparent
-// power measured independently from the RMS registers by more than maxDivergence.
-//
-// sApparentFromEnergy = APENERGY / _sampleTime ; sApparentFromRms = voltage x IRMS.
-// The two accumulators are independent, and IRMS is NOT on the reset-on-read path,
-// so it stays truthful when the energy path is corrupted by a bad accumulation
-// window (partials / mux artifacts) - the residual the RSTREAD root fix does not
-// cover. Compare APPARENT-vs-APPARENT only: power factor is irrelevant, so a
-// legitimately low-PF or reactive load never false-trips.
-//
-// Divergence is |sEnergy - sRms| / sRms. Returns false (keep) when there is no
-// meaningful current to compare against (sRms at or below rmsFloor) or when either
-// input is NaN - the witness only rejects a positive disagreement, it never invents
-// one. rmsFloor guards the near-zero region where the ratio is meaningless.
-//
-// The energy is an average over the whole window, IRMS follows the load with a ~20 ms
-// time constant. When a load switches inside the window the two disagree although both
-// are right, so the energy may lie anywhere between the RMS at the start and at the end
-// of the window. sApparentFromRmsStart is NaN when the start is unknown: only the end
-// is compared then.
-bool apparentWitnessDiverges(float sApparentFromEnergy, float sApparentFromRms,
-                             float maxDivergence, float rmsFloor,
-                             float sApparentFromRmsStart = NAN);
 
 // ============================================================================
 // WDRR weighting

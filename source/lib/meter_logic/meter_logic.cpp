@@ -85,24 +85,6 @@ float energyIncrementWh(float power, uint64_t deltaMillis) {
 }
 
 // ----------------------------------------------------------------------------
-// RMS witness (energy-path integrity)
-// ----------------------------------------------------------------------------
-bool apparentWitnessDiverges(float sApparentFromEnergy, float sApparentFromRms,
-                             float maxDivergence, float rmsFloor,
-                             float sApparentFromRmsStart) {
-    // Never invent a disagreement from a NaN or from the near-zero region where the
-    // ratio is meaningless (no meaningful current to witness against).
-    if (std::isnan(sApparentFromEnergy) || std::isnan(sApparentFromRms)) return false;
-    if (sApparentFromRms <= rmsFloor) return false;
-
-    // fmin/fmax ignore a NaN start
-    float lowest = std::fmin(sApparentFromRms, sApparentFromRmsStart);
-    float highest = std::fmax(sApparentFromRms, sApparentFromRmsStart);
-    return sApparentFromEnergy > highest * (1.0f + maxDivergence) ||
-           sApparentFromEnergy < lowest * (1.0f - maxDivergence);
-}
-
-// ----------------------------------------------------------------------------
 // WDRR weighting
 // ----------------------------------------------------------------------------
 bool roleHasSchedulingPriority(ChannelRole role) {
