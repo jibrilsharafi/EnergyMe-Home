@@ -5,8 +5,8 @@
 
 #include <cstdint>
 
-// Pure rules for the NTP time floor: the earliest time the clock may be set to by
-// an NTP answer. UnixTime::isValid only catches garbage, so a wrong-but-plausible
+// Pure rules for the time floor: the earliest time the clock may be set to by an
+// NTP or cloud answer. UnixTime::isValid only catches garbage, so a wrong-but-plausible
 // answer (a server handing back 2023) used to be accepted, and every MQTT payload
 // was stamped with it until the next resync happened to get a good answer.
 //
@@ -33,7 +33,7 @@ uint32_t toFloor(uint64_t unixSeconds);
 // persisted floor.
 uint32_t effective(uint64_t buildFloor, uint64_t persistedFloor);
 
-// True when an NTP answer may set the clock: at most the tolerance
+// True when an answer may set the clock: at most the tolerance
 // (TIME_FLOOR_TOLERANCE_SECONDS) before the floor.
 bool accepts(uint32_t floor, uint64_t candidateSeconds, uint32_t toleranceSeconds);
 
@@ -62,13 +62,13 @@ bool isZeroTransmitArtifact(uint64_t candidateSeconds);
 
 struct AnswerOutcome {
     bool accept;    // the answer may set the clock
-    uint32_t floor; // the floor after it
+    uint32_t floor; // the floor once it has set the clock
 };
 
-// The sntp_sync_time override: an NTP answer checked against the floor, then raising it
-// to the answer, at most to the ceiling. A single bogus future answer still steps the
-// clock (as before the floor existed), but the floor it leaves is not past real time, so
-// the next genuine answer steps it back. The zero-transmit artifact and answers outside
+// An NTP or cloud answer checked against the floor. If it then sets the clock (ClockTrust
+// decides), the floor is raised to it, at most to the ceiling. A single bogus future answer
+// can still step an unverified clock, but the floor it leaves is not past real time, so the
+// next genuine answer steps it back. The zero-transmit artifact and answers outside
 // UnixTime's valid range are rejected whatever the floor.
 AnswerOutcome onAnswer(uint32_t floor, uint32_t anchorSeconds, uint32_t uptimeSeconds,
                        uint64_t candidateSeconds, uint32_t toleranceSeconds);

@@ -78,6 +78,14 @@
 #define MQTT_PREFERENCES_OTA_PENDING_KEY "ota_pending"
 #define MQTT_PREFERENCES_OTA_EXPECTED_SHA256_KEY "ota_sha256" // Expected firmware SHA256 for validation
 
+// Cloud clock check: a jobs/get request, whose response carries the server time over the
+// authenticated session. The client token, echoed back, tells it from the job list request
+// and carries the send time.
+#define CLOUD_CLOCK_CHECK_INTERVAL (60 * 60 * 1000)
+#define CLOUD_CLOCK_CHECK_RETRY_INTERVAL (10 * 60 * 1000)
+#define CLOUD_CLOCK_CHECK_MAX_ROUND_TRIP (10 * 1000) // Half of it is the error, to stay within the ClockTrust tolerance
+#define CLOUD_CLOCK_CHECK_TOKEN_PREFIX "clock-"
+
 // MQTT buffer sizes - all moved to PSRAM for better memory utilization
 // 9 KB sized for the worst-case inbound shadow /update/delta (changed desired
 // fields + per-field metadata) now that /update/accepted is intentionally not

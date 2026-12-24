@@ -106,6 +106,7 @@ namespace Mqtt
     static uint64_t _nextGridPublishUnixSecond = 0;
     // Next energy publish deadline (unix seconds, wall-clock aligned); 0 = not yet scheduled
     static uint64_t _nextEnergyPublishUnixSecond = 0;
+    static uint64_t _nextCloudClockCheckMillis = 0; // 0: due now
     // Boundary of the last energy snapshot that reached the broker
     static uint64_t _lastLiveEnergyBoundaryUnixSecond = 0;
 
@@ -289,6 +290,7 @@ namespace Mqtt
     
     // AWS IoT Jobs OTA functions
     static bool _validateAwsIotJobMessage(const char* message, const char* topic);
+    static bool _handleCloudClockResponse(JsonDocument &doc);
     static void _handleJobListResponse(JsonDocument &doc);
     static void _handleSingleJobExecution(JsonDocument &doc);
     static void _publishOtaJobDetail(const char* jobId);
@@ -354,6 +356,7 @@ namespace Mqtt
     static bool _publishMeterStreaming();
     static bool _publishMeterJson();
     static bool _publishOtaJobsRequestJson();
+    static void _publishCloudClockCheck();
     
     // Certificate management
     static void _clearCertificatesRuntime();
@@ -2538,6 +2541,21 @@ namespace Mqtt
         return true;
     }
 
+    // True when the message answers a clock check, which must not start the jobs it lists
+    static bool _handleCloudClockResponse(JsonDocument &doc) {
+        const char* token = doc["clientToken"] | "";
+        if (!startsWith(token, CLOUD_CLOCK_CHECK_TOKEN_PREFIX)) return false;
+
+        uint64_t roundTrip = millis64() - strtoull(token + strlen(CLOUD_CLOCK_CHECK_TOKEN_PREFIX), nullptr, 10);
+        if (roundTrip > CLOUD_CLOCK_CHECK_MAX_ROUND_TRIP) {
+            LOG_DEBUG("Cloud clock check took %llu ms, too long to be used", roundTrip);
+            return true;
+        }
+        CustomTime::onCloudTime(doc["timestamp"] | 0ULL, (uint32_t)roundTrip);
+        _nextCloudClockCheckMillis = millis64() + CLOUD_CLOCK_CHECK_INTERVAL;
+        return true;
+    }
+
     static void _handleJobListResponse(JsonDocument &doc) {
         // Handle queued jobs first
         if (doc["queuedJobs"].is<JsonArray>()) {
@@ -2725,6 +2743,7 @@ namespace Mqtt
             return;
         }
 
+        if (_handleCloudClockResponse(doc)) return;
         if (endsWith(topic, "jobs/get/accepted")) _handleJobListResponse(doc);
         else if (endsWith(topic, "jobs/notify-next") || strstr(topic, "/get/accepted") != nullptr) _handleSingleJobExecution(doc);
     }
@@ -3040,7 +3059,8 @@ namespace Mqtt
         if (_publishMqtt.systemDynamic) {_publishSystemDynamic(); if (_cloudSessionLost("system dynamic info")) return;}
         if (_publishMqtt.statistics) {_publishStatistics(); if (_cloudSessionLost("statistics")) return;}
         if (_publishMqtt.crash) {_publishCrash(); if (_cloudSessionLost("crash data")) return;}
-        if (_publishMqtt.requestOta) {_publishOtaJobsRequest();}
+        if (_publishMqtt.requestOta) {_publishOtaJobsRequest(); if (_cloudSessionLost("OTA request")) return;}
+        if (millis64() >= _nextCloudClockCheckMillis) _publishCloudClockCheck();
     }
 
     static void _checkIfPublishMeterNeeded() {
@@ -3079,7 +3099,8 @@ namespace Mqtt
         // First check since (re)connect: schedule the next aligned boundary
         // rather than publishing immediately, so even the first grid publish
         // lands on wall-clock alignment.
-        if (_nextGridPublishUnixSecond == 0) {
+        // Also after the clock stepped back, instead of waiting for it to catch up.
+        if (_nextGridPublishUnixSecond == 0 || _nextGridPublishUnixSecond > nowUnixSecond + 2 * MQTT_GRID_PUBLISH_ALIGN_SECONDS) {
             _nextGridPublishUnixSecond = MqttGridSchedule::nextAlignedBoundarySeconds(nowUnixSecond, MQTT_GRID_PUBLISH_ALIGN_SECONDS);
             return;
         }
@@ -3381,6 +3402,7 @@ namespace Mqtt
             _publishMqtt.systemDynamic = true;
             _publishMqtt.statistics = true;
             _publishMqtt.requestOta = true;
+            _nextCloudClockCheckMillis = 0;
 
             return true;
         } else {
@@ -3735,6 +3757,22 @@ namespace Mqtt
 
         LOG_DEBUG("OTA request published successfully");
         return true;
+    }
+
+    static void _publishCloudClockCheck() {
+        // Set before the outcome is known: a failure or a lost response waits for the retry interval
+        _nextCloudClockCheckMillis = millis64() + CLOUD_CLOCK_CHECK_RETRY_INTERVAL;
+
+        char token[sizeof(CLOUD_CLOCK_CHECK_TOKEN_PREFIX) + 20]; // 20: digits of a uint64_t
+        snprintf(token, sizeof(token), CLOUD_CLOCK_CHECK_TOKEN_PREFIX "%llu", millis64());
+
+        SpiRamAllocator allocator;
+        JsonDocument doc(&allocator);
+        doc["clientToken"] = token;
+
+        char topic[MQTT_TOPIC_BUFFER_SIZE];
+        _constructMqttTopicReservedThings("jobs/get", topic, sizeof(topic));
+        if (!_publishJsonStreaming(doc, topic)) LOG_DEBUG("Failed to publish the cloud clock check");
     }
 
     static void _publishOtaJobDetail(const char* jobId) {
