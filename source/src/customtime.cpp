@@ -7,8 +7,10 @@
 #include "esp_timer.h"
 
 #include "customtime.h"
+#include "clock_trust.h"
 #include "customnet.h"
 #include "duration_format.h"
+#include "shadow.h"
 #include "time_floor.h"
 #include "unix_time.h"
 
@@ -23,7 +25,7 @@ namespace CustomTime {
     // Static variables to maintain state
     static std::atomic<bool> _begun{false};
     static std::atomic<bool> _clockWasValid{false}; // logs the first valid reading once; the state is the clock itself
-    static std::atomic<bool> _syncAttemptInProgress{false};
+    static std::atomic<uint32_t> _syncClaimedAt{0}; // uptime + 1 of the task doing the sync work; 0: free
     static uint64_t _lastSyncAttempt = 0;
 
     // Backing storage for the gateway server string passed into configTime(); must
@@ -31,29 +33,67 @@ namespace CustomTime {
     // the pointer it is given, not a copy.
     static char _gatewayNtpServer[IP_ADDRESS_BUFFER_SIZE];
 
-    // Time floor state (see TimeFloor). Written from the sntp_sync_time override on the lwIP
-    // tcpip thread, where NVS and the logger are off limits, so it hands its work over to task
-    // context (_handleRejectedAnswer, persistPendingFloor) through these atomics. The floor
-    // starts at the build floor so an answer landing before begin() is already guarded.
+    // Time floor state (see TimeFloor), raised by the holder of the sync claim and
+    // lowered by a manual set on another task. The raise is persisted later, from a task with
+    // the stack for an NVS write (persistPendingFloor).
     static std::atomic<uint32_t> _floorSeconds{static_cast<uint32_t>(GIT_COMMIT_UNIX_TIME)};
     static std::atomic<uint32_t> _anchorSeconds{static_cast<uint32_t>(GIT_COMMIT_UNIX_TIME)}; // TimeFloor::ceiling
     static std::atomic<uint32_t> _pendingFloorPersist{0}; // 0: nothing to persist
+    static uint64_t _lastFloorWarningMillis = 0;          // 0: never warned
 
-    static std::atomic<uint32_t> _rejectedCandidate{0};
-    static std::atomic<bool> _rejectionPending{false};
-    static std::atomic<uint32_t> _lastRejectionWarningSeconds{0}; // uptime; 0: never warned
+    // Time answers, handed from where they arrive (the lwIP tcpip thread, the MQTT task) to
+    // whichever task polls isTimeSynched(), which decides and sets the clock. Kept as unix time
+    // minus uptime, so the wait in between costs no accuracy.
+    struct TimeAnswer {
+        bool pending;
+        uint64_t unixSeconds;
+        int64_t offsetMicros;
+    };
+    static portMUX_TYPE _answerMux = portMUX_INITIALIZER_UNLOCKED;
+    static TimeAnswer _ntpAnswer = {};
+    static TimeAnswer _cloudAnswer = {};
+    static std::atomic<bool> _manualSetPending{false};
 
-    static std::atomic<bool> _skipGatewayOnce{false};
-    static std::atomic<bool> _gatewaySkipped{false}; // current SNTP server set has no gateway
+    // One source at a time, in this order, until ClockTrust is settled or all were asked. lwIP
+    // only ever knows the one being asked: given more it moves between them by itself, and an
+    // answer could not be attributed to its source.
+    static constexpr ClockTrust::Source NTP_SOURCES[] = {
+        ClockTrust::Source::GATEWAY, ClockTrust::Source::POOL, ClockTrust::Source::CLOUDFLARE};
+    static constexpr uint8_t NTP_SOURCE_COUNT = sizeof(NTP_SOURCES) / sizeof(NTP_SOURCES[0]);
+
+    // Touched only by the holder of the sync claim
+    static ClockTrust::State _trust;
+    static uint8_t _nextSourceIndex = NTP_SOURCE_COUNT; // NTP_SOURCE_COUNT: no more sources to ask
+    static ClockTrust::Source _askedSource = ClockTrust::Source::NONE;
+    static uint64_t _lastQueryMillis = 0;
+    static uint8_t _disputeRetries = 0; // early rounds since the sources last agreed
+    static uint64_t _lastRefusalWarningMillis = 0; // 0: never warned
+
+    // What the info shadow reports, copied out so that the MQTT task never reads _trust
+    struct ClockStatus {
+        ClockTrust::Source source;
+        ClockTrust::Verification verification;
+        bool cloudSkewKnown;
+        int32_t cloudSkewSeconds; // clock minus cloud time at the last check, before any correction
+        ClockTrust::Source refusedSource; // NONE: no answer refused in this boot
+        int32_t refusedSkewSeconds;
+        uint64_t refusedAtUnix;
+    };
+    static portMUX_TYPE _statusMux = portMUX_INITIALIZER_UNLOCKED;
+    static ClockStatus _status = {};
 
     static uint32_t _uptimeSeconds() {
         return static_cast<uint32_t>(esp_timer_get_time() / 1000000LL);
     }
 
-    static bool _getTime();
+    static int64_t _clockOffsetMicros() {
+        struct timeval tv;
+        gettimeofday(&tv, NULL);
+        return (int64_t)tv.tv_sec * 1000000LL + (int64_t)tv.tv_usec - esp_timer_get_time();
+    }
+
     static bool _isClockValid();
     static void _checkAndSyncTime();
-    static void _configureNtpServers();
 
     static void _persistFloor(uint32_t floorSeconds) {
         Preferences preferences;
@@ -84,15 +124,20 @@ namespace CustomTime {
                   (uint64_t)bootFloor, (uint64_t)GIT_COMMIT_UNIX_TIME, (uint64_t)persistedFloor);
 
         // Initial sync attempt. Waiting here is fine: the setup task is not on the task watchdog.
-        _configureNtpServers();
-        _lastSyncAttempt = millis64();
-        _getTime();
+        // Without a network the request stays pending, for the tasks that poll isTimeSynched().
+        requestResync();
+        uint64_t startMillis = millis64();
+        do {
+            _checkAndSyncTime();
+            if (_isClockValid()) break;
+            delay(TIME_SYNC_BOOT_POLL_INTERVAL);
+        } while (millis64() - startMillis < TIME_SYNC_BOOT_WAIT);
 
         _begun.store(true);
         return isTimeSynched();
     }
 
-    // Derived from the clock on every call. Both clock setters (sntp_sync_time, setUnixTime)
+    // Derived from the clock on every call. Both clock setters (_handleAnswer, setUnixTime)
     // keep it in the valid range, so once valid it stays valid. False before begin(): the
     // clock kept across a soft reset is valid too, and the tasks started before begin() would
     // otherwise trust it before NTP has even been configured.
@@ -276,51 +321,58 @@ namespace CustomTime {
             LOG_ERROR("Failed to set system time");
             return false;
         }
+        _manualSetPending.store(true);
 
         LOG_INFO("Time manually synchronized: %llu (time floor %llu)", unixSeconds, (uint64_t)outcome.floor);
         return true;
     }
 
-    // Gateway first (many routers answer NTP on their own LAN IP), then the two
-    // compiled-in public fallbacks. Reads the gateway fresh every call so a DHCP
-    // renewal, static IP change, interface failover (ETH<->STA on Pro), or
-    // reconnect to a different network is picked up with no stale state.
-    static void _configureNtpServers() {
-        if (_skipGatewayOnce.exchange(false)) {
-            // lwIP does not move on to another server after a plausible-but-wrong answer, and its
-            // current server index survives sntp_stop()/sntp_init(): the next request goes to
-            // the same slot. So every slot gets a server other than the one it held in the
-            // regular set, and no slot is left NULL (lwIP would reuse the slot's stale address).
-            configTime(0, 0, NTP_SERVER_1, NTP_SERVER_2, NTP_SERVER_1);
-            _gatewaySkipped.store(true);
-            return;
-        }
-
-        IPAddress gateway = (CustomEth::activeInterface() == InterfaceArbitration::Interface::ETHERNET)
-                                ? ETH.gatewayIP()
-                                : WiFi.gatewayIP();
-        snprintf(_gatewayNtpServer, sizeof(_gatewayNtpServer), "%s", gateway.toString().c_str());
-        configTime(0, 0, _gatewayNtpServer, NTP_SERVER_1, NTP_SERVER_2);
-        _gatewaySkipped.store(false);
+    static void _postAnswer(TimeAnswer& slot, uint64_t unixSeconds, int64_t offsetMicros) {
+        portENTER_CRITICAL(&_answerMux);
+        slot = {true, unixSeconds, offsetMicros};
+        portEXIT_CRITICAL(&_answerMux);
     }
 
-    static bool _getTime() {
-        struct tm timeinfo;
-        if (!getLocalTime(&timeinfo)) {
-            LOG_DEBUG("Failed to get local time from NTP");
-            return false;
+    static bool _takeAnswer(TimeAnswer& slot, TimeAnswer& answer) {
+        portENTER_CRITICAL(&_answerMux);
+        answer = slot;
+        slot.pending = false;
+        portEXIT_CRITICAL(&_answerMux);
+        return answer.pending;
+    }
+
+    void onCloudTime(uint64_t unixSeconds, uint32_t roundTripMillis) {
+        if (!isUnixTimeValid(unixSeconds, false)) {
+            LOG_DEBUG("Ignoring invalid cloud time %llu", unixSeconds);
+            return;
         }
-        
-        time_t now;
-        time(&now);
-        
-        if (!isUnixTimeValid(now, false)) {
-            LOG_DEBUG("Retrieved time is outside valid range: %ld", now);
-            return false;
+        // Sent somewhere within the round trip and truncated to the second: take the middle of both
+        int64_t nowMicros = (int64_t)unixSeconds * 1000000LL + 500000LL + (int64_t)roundTripMillis * 500LL;
+        _postAnswer(_cloudAnswer, unixSeconds, nowMicros - esp_timer_get_time());
+    }
+
+    // Reads the gateway fresh every time so a DHCP renewal, static IP change, interface
+    // failover (ETH<->STA on Pro), or reconnect to a different network is picked up with no
+    // stale state.
+    static void _askNtp(ClockTrust::Source source) {
+        const char* server = NTP_SERVER_1;
+        if (source == ClockTrust::Source::GATEWAY) {
+            IPAddress gateway = (CustomEth::activeInterface() == InterfaceArbitration::Interface::ETHERNET)
+                                    ? ETH.gatewayIP()
+                                    : WiFi.gatewayIP();
+            snprintf(_gatewayNtpServer, sizeof(_gatewayNtpServer), "%s", gateway.toString().c_str());
+            server = _gatewayNtpServer;
+        } else if (source == ClockTrust::Source::CLOUDFLARE) {
+            server = NTP_SERVER_2;
         }
-        
-        LOG_DEBUG("Time sync successful: %ld", now);
-        return true;
+        configTime(0, 0, server);
+
+        // configTime() closed the old socket, so anything still here came from the previous source
+        TimeAnswer stale;
+        _takeAnswer(_ntpAnswer, stale);
+        _askedSource = source;
+        _lastQueryMillis = millis64();
+        LOG_DEBUG("Asked the time to %s (%s)", ClockTrust::sourceName(source), server);
     }
 
     // A flag rather than zeroing _lastSyncAttempt: that only reads as "due" once the uptime
@@ -337,39 +389,130 @@ namespace CustomTime {
         if (pendingFloor != 0) _persistFloor(pendingFloor);
     }
 
-    // Task-context half of a rejection in the sntp_sync_time override. Consume-and-clear with
-    // exchange(): isTimeSynched() runs from several tasks and each rejection must be handled once.
-    static void _handleRejectedAnswer() {
-        if (!_rejectionPending.exchange(false)) return;
+    // Rate limit for the warnings a persistently wrong source would repeat at every sync
+    static bool _isWarningDue(uint64_t& lastWarningMillis, uint64_t intervalMillis) {
+        uint64_t now = millis64();
+        if (lastWarningMillis != 0 && now - lastWarningMillis < intervalMillis) return false;
+        lastWarningMillis = now;
+        return true;
+    }
 
-        uint64_t candidate = _rejectedCandidate.load();
-        uint64_t floorSeconds = _floorSeconds.load();
-
-        // Throttled: with a floor that is itself wrong (future-dated) every answer is rejected,
-        // and an unsynced device retries every minute - that must not flood the saved log.
-        uint32_t nowSeconds = _uptimeSeconds();
-        uint32_t lastWarning = _lastRejectionWarningSeconds.load();
-        if (lastWarning == 0 || nowSeconds - lastWarning >= TIME_SYNC_INTERVAL / 1000) {
-            _lastRejectionWarningSeconds.store(nowSeconds);
-            if (TimeFloor::isZeroTransmitArtifact(candidate)) {
-                LOG_WARNING("Rejected NTP time %llu: zero transmit timestamp (unsynchronized server). Keeping the current clock",
-                            candidate);
-            } else if (!isUnixTimeValid(candidate, false)) {
-                LOG_WARNING("Rejected NTP time %llu: outside the valid range. Keeping the current clock", candidate);
-            } else {
-                LOG_WARNING("Rejected NTP time %llu: more than %d s before the time floor %llu. Keeping the current clock",
-                            candidate, TIME_FLOOR_TOLERANCE_SECONDS, floorSeconds);
-            }
+    static void _logFloorRejection(ClockTrust::Source source, uint64_t candidate, uint32_t floorSeconds) {
+        const char* name = ClockTrust::sourceName(source);
+        if (!_isWarningDue(_lastFloorWarningMillis, TIME_SYNC_INTERVAL)) {
+            LOG_DEBUG("Rejected time %llu from %s (time floor %llu)", candidate, name, (uint64_t)floorSeconds);
+        } else if (TimeFloor::isZeroTransmitArtifact(candidate)) {
+            LOG_WARNING("Rejected time %llu from %s: zero transmit timestamp (unsynchronized server). Keeping the current clock",
+                        candidate, name);
+        } else if (!isUnixTimeValid(candidate, false)) {
+            LOG_WARNING("Rejected time %llu from %s: outside the valid range. Keeping the current clock", candidate, name);
         } else {
-            LOG_DEBUG("Rejected NTP time %llu (time floor %llu)", candidate, floorSeconds);
+            LOG_WARNING("Rejected time %llu from %s: more than %d s before the time floor %llu. Keeping the current clock",
+                        candidate, name, TIME_FLOOR_TOLERANCE_SECONDS, (uint64_t)floorSeconds);
+        }
+    }
+
+    static bool _setClock(int64_t offsetMicros) {
+        int64_t nowMicros = offsetMicros + esp_timer_get_time();
+        struct timeval tv;
+        tv.tv_sec = (time_t)(nowMicros / 1000000LL);
+        tv.tv_usec = (suseconds_t)(nowMicros % 1000000LL);
+        return settimeofday(&tv, NULL) == 0;
+    }
+
+    static void _updateStatus(ClockTrust::Verification verification) {
+        portENTER_CRITICAL(&_statusMux);
+        _status.source = _trust.clockSource;
+        _status.verification = verification;
+        portEXIT_CRITICAL(&_statusMux);
+    }
+
+    // Decides on one answer and sets the clock. Returns true when no other source is needed.
+    static bool _handleAnswer(ClockTrust::Source source, const TimeAnswer& answer) {
+        uint32_t floorSeconds = _floorSeconds.load();
+        TimeFloor::AnswerOutcome outcome =
+            TimeFloor::onAnswer(floorSeconds, _anchorSeconds.load(), _uptimeSeconds(), answer.unixSeconds,
+                                TIME_FLOOR_TOLERANCE_SECONDS);
+        if (!outcome.accept) {
+            _logFloorRejection(source, answer.unixSeconds, floorSeconds);
+            return false;
         }
 
-        // lwIP counts the rejected answer as a success and would not ask again for hours. Retry
-        // right away without the gateway, once: if the gateway-free set was already the one
-        // rejected, the regular schedule takes over instead of hammering the public servers.
-        if (!_gatewaySkipped.load()) {
-            _skipGatewayOnce.store(true);
-            _resyncRequested = true;
+        bool clockValid = _isClockValid();
+        int64_t clockOffset = _clockOffsetMicros();
+        int64_t stepSeconds = (answer.offsetMicros - clockOffset) / 1000000LL;
+        ClockTrust::Source previousSource = _trust.clockSource;
+
+        ClockTrust::Decision decision =
+            ClockTrust::onAnswer(_trust, source, answer.offsetMicros, clockValid, clockOffset, _uptimeSeconds());
+        ClockTrust::Verification verification = ClockTrust::currentVerification(_trust, _uptimeSeconds());
+        bool agreed = clockValid && ClockTrust::agree(answer.offsetMicros, clockOffset);
+        bool refused = !decision.apply && !agreed;
+
+        if (decision.apply) {
+            if (!_setClock(answer.offsetMicros)) LOG_ERROR("Failed to set system time");
+            if (outcome.floor != floorSeconds) {
+                _floorSeconds.store(outcome.floor);
+                _pendingFloorPersist.store(outcome.floor);
+            }
+        }
+
+        if (decision.settled) _disputeRetries = 0;
+
+        // Against what was last reported, so a verification that lapsed in between shows too
+        bool report = verification != _status.verification;
+        _updateStatus(verification);
+        uint64_t nowUnix = getUnixTime();
+        portENTER_CRITICAL(&_statusMux);
+        if (source == ClockTrust::Source::CLOUD && clockValid) {
+            // Also when the skew is gone, so the shadow does not keep showing a corrected one
+            report |= !ClockTrust::agree(_status.cloudSkewSeconds * 1000000LL, -stepSeconds * 1000000LL);
+            _status.cloudSkewKnown = true;
+            _status.cloudSkewSeconds = (int32_t)-stepSeconds;
+        }
+        if (refused) {
+            _status.refusedSource = source;
+            _status.refusedSkewSeconds = (int32_t)stepSeconds;
+            _status.refusedAtUnix = nowUnix;
+        }
+        portEXIT_CRITICAL(&_statusMux);
+
+        const char* name = ClockTrust::sourceName(source);
+        if (refused) {
+            if (_isWarningDue(_lastRefusalWarningMillis, TIME_REFUSAL_WARNING_INTERVAL)) {
+                LOG_WARNING("Ignored the time from %s: %+lld s from the current clock (set by %s, verified by %s)", name,
+                            stepSeconds, ClockTrust::sourceName(_trust.clockSource), ClockTrust::verificationName(verification));
+                report = true;
+            } else {
+                LOG_DEBUG("Ignored the time from %s: %+lld s from the current clock", name, stepSeconds);
+            }
+        } else if (clockValid && !agreed) {
+            // A clock kept across a reset is expected to be off until the first answer
+            if (previousSource == ClockTrust::Source::NONE) {
+                LOG_INFO("Clock corrected by %+lld s after the restart (%s)", stepSeconds, name);
+            } else {
+                LOG_WARNING("Clock stepped by %+lld s: set by %s, was set by %s", stepSeconds, name,
+                            ClockTrust::sourceName(previousSource));
+                report = true;
+            }
+        }
+        if (report) Shadow::requestReport("info");
+        return decision.settled;
+    }
+
+    void statusToJson(JsonObject json) {
+        portENTER_CRITICAL(&_statusMux);
+        ClockStatus status = _status;
+        portEXIT_CRITICAL(&_statusMux);
+
+        json["source"] = ClockTrust::sourceName(status.source);
+        json["verified_by"] = ClockTrust::verificationName(status.verification);
+        if (status.cloudSkewKnown) json["cloud_skew_s"] = status.cloudSkewSeconds;
+        if (status.refusedSource != ClockTrust::Source::NONE) {
+            JsonObject refused = json["last_refused"].to<JsonObject>();
+            refused["source"] = ClockTrust::sourceName(status.refusedSource);
+            refused["skew_s"] = status.refusedSkewSeconds;
+            refused["unix"] = status.refusedAtUnix;
         }
     }
 
@@ -380,83 +523,63 @@ namespace CustomTime {
     }
 
     // Never waits: this runs on caller tasks, including async_tcp, which is on the 5 s task
-    // watchdog. configTime() only kicks SNTP; the answer lands asynchronously (sntp_sync_time)
-    // and isTimeSynched() sees it on a later call.
+    // watchdog. _askNtp() only kicks SNTP; the answer lands asynchronously (sntp_sync_time)
+    // and is handled on a later call.
     static void _checkAndSyncTime() {
-        // One task at a time, from the rejection hand-off to the reconfiguration: a second one
-        // acting on stale state would reinstate the regular server set and undo the gateway-free
-        // retry after a rejected answer. A busy caller just returns; the holder does the work.
-        bool idle = false;
-        if (!_syncAttemptInProgress.compare_exchange_strong(idle, true)) return;
+        // One task at a time: the round and the trust state belong to the holder. A busy caller
+        // just returns; the holder does the work. Nothing below waits, so a claim this old was
+        // left by a task deleted while holding it.
+        uint32_t holder = _syncClaimedAt.load();
+        uint32_t claim = _uptimeSeconds() + 1; // read after the holder's, so it is never the older one
+        if (holder != 0 && claim - holder < TIME_SYNC_CLAIM_TIMEOUT_SECONDS) return;
+        if (!_syncClaimedAt.compare_exchange_strong(holder, claim)) return;
 
-        _handleRejectedAnswer();
+        if (_manualSetPending.exchange(false)) {
+            ClockTrust::onManualSet(_trust);
+            _updateStatus(ClockTrust::Verification::NONE);
+            Shadow::requestReport("info");
+        }
 
         uint64_t currentTime = millis64();
+        bool askNext = currentTime - _lastQueryMillis >= (uint64_t)NTP_ANSWER_TIMEOUT;
 
-        // Either enough time has passed since last successful sync, or we failed previously and we retry earlier
+        TimeAnswer answer;
+        if (_takeAnswer(_cloudAnswer, answer)) _handleAnswer(ClockTrust::Source::CLOUD, answer);
+        if (_takeAnswer(_ntpAnswer, answer)) {
+            if (_handleAnswer(_askedSource, answer)) _nextSourceIndex = NTP_SOURCE_COUNT;
+            else askNext = true;
+        }
+
+        // Either enough time has passed since last sync, or it failed or left the sources in
+        // disagreement and we retry earlier
         bool isTimeToSync = (currentTime - _lastSyncAttempt >= (uint64_t)TIME_SYNC_INTERVAL);
-        bool needToRetry = !_isClockValid() && (currentTime - _lastSyncAttempt >= (uint64_t)TIME_SYNC_RETRY_IF_NOT_SYNCHED);
-        if (!isTimeToSync && !needToRetry && !_resyncRequested) {
-            _syncAttemptInProgress.store(false);
+        bool isDisputed = _disputeRetries < TIME_SYNC_MAX_DISPUTE_RETRIES && ClockTrust::isDisputed(_trust, _uptimeSeconds());
+        bool needToRetry = (!_isClockValid() || isDisputed) && (currentTime - _lastSyncAttempt >= (uint64_t)TIME_SYNC_RETRY_IF_NOT_SYNCHED);
+        bool startRound = isTimeToSync || needToRetry || _resyncRequested;
+        if (!startRound && !(askNext && _nextSourceIndex < NTP_SOURCE_COUNT)) {
+            _syncClaimedAt.store(0);
             return;
         }
 
         // Link only, no internet probe: it blocked every caller for up to 3 s when the uplink was
         // down, and a gateway-only LAN can still answer NTP.
         if (CustomNet::isFullyConnected(false)) {
-            _resyncRequested = false;
-            _lastSyncAttempt = currentTime;
-            _configureNtpServers();
-            if (!_isClockValid()) LOG_DEBUG("Time sync requested, waiting for an NTP answer");
-        } else {
-            LOG_DEBUG("Skipping time sync - no network connectivity");
+            if (startRound) {
+                _resyncRequested = false;
+                _lastSyncAttempt = currentTime;
+                _nextSourceIndex = 0;
+                if (isDisputed) _disputeRetries++;
+            }
+            _askNtp(NTP_SOURCES[_nextSourceIndex++]);
         }
-        _syncAttemptInProgress.store(false);
+        _syncClaimedAt.store(0);
     }
 };
 
 // Replaces the weak default in ESP-IDF components/lwip/apps/sntp/sntp.c (esp_sntp.h documents
-// the override). lwIP steps the clock in here, on its own schedule as well as after configTime(),
-// so checking the time afterwards in _getTime() is too late: the clock has already jumped.
-// Runs on the lwIP tcpip thread (4 KB stack, core lock held): atomics only, no NVS, no logger.
+// the override), which steps the clock to whatever a server answers. Runs on the lwIP tcpip
+// thread (4 KB stack, core lock held): it only hands the answer over.
 extern "C" void sntp_sync_time(struct timeval *tv) {
-    uint64_t candidate = (uint64_t)tv->tv_sec;
-    uint32_t floorSeconds = CustomTime::_floorSeconds.load();
-    TimeFloor::AnswerOutcome outcome =
-        TimeFloor::onAnswer(floorSeconds, CustomTime::_anchorSeconds.load(), CustomTime::_uptimeSeconds(), candidate,
-                            TIME_FLOOR_TOLERANCE_SECONDS);
-    if (!outcome.accept) {
-        // Clock and sync status untouched: a device that was synced keeps its running clock
-        CustomTime::_rejectedCandidate.store(static_cast<uint32_t>(candidate));
-        CustomTime::_rejectionPending.store(true);
-        return;
-    }
-
-    // The default body (IDF release/v5.5), minus its debug logs. Its time_sync_notification_cb
-    // is static in sntp.c and unreachable from here; nothing in this firmware registers one.
-    sntp_sync_mode_t mode = sntp_get_sync_mode();
-    if (mode == SNTP_SYNC_MODE_IMMED) {
-        settimeofday(tv, NULL);
-        sntp_set_sync_status(SNTP_SYNC_STATUS_COMPLETED);
-    } else if (mode == SNTP_SYNC_MODE_SMOOTH) {
-        struct timeval now;
-        gettimeofday(&now, NULL);
-        int64_t cpuTime = (int64_t)now.tv_sec * 1000000LL + (int64_t)now.tv_usec;
-        int64_t sntpTime = (int64_t)tv->tv_sec * 1000000LL + (int64_t)tv->tv_usec;
-        int64_t delta = sntpTime - cpuTime;
-        struct timeval tvDelta;
-        tvDelta.tv_sec = (time_t)(delta / 1000000LL);
-        tvDelta.tv_usec = (suseconds_t)(delta % 1000000LL);
-        if (adjtime(&tvDelta, NULL) == -1) {
-            settimeofday(tv, NULL);
-            sntp_set_sync_status(SNTP_SYNC_STATUS_COMPLETED);
-        } else {
-            sntp_set_sync_status(SNTP_SYNC_STATUS_IN_PROGRESS);
-        }
-    }
-
-    if (outcome.floor != floorSeconds) {
-        CustomTime::_floorSeconds.store(outcome.floor);
-        CustomTime::_pendingFloorPersist.store(outcome.floor);
-    }
+    int64_t unixMicros = (int64_t)tv->tv_sec * 1000000LL + (int64_t)tv->tv_usec;
+    CustomTime::_postAnswer(CustomTime::_ntpAnswer, (uint64_t)tv->tv_sec, unixMicros - esp_timer_get_time());
 }
