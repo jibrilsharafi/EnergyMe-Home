@@ -291,7 +291,7 @@ namespace Mqtt
     void pushLog(const LogEntry& entry);
     void releaseHeldLogs(); // before a restart: the lines still held go out with the next log line
     void pushMeter(const PayloadMeter& payload);
-    void discardQueuedMeterData(); // drops meter points queued while cloud services were held during setup
+    void discardQueuedMeasurements(); // drops power, grid and alarm entries queued while cloud services were held during setup or switched off
     void pushGrid(const PayloadGridPoint& point);
 
     // Queues a high-priority alarm and wakes the MQTT task (requestImmediatePublish).
