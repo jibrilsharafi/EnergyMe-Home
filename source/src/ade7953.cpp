@@ -32,7 +32,8 @@ namespace Ade7953
 
     // Timing and measurement variables
     static uint64_t _sampleTime; // in milliseconds, requested time between linecycles readings
-    static float _windowHours = 0.0f; // Real length of the accumulation window, which is a whole number of half line cycles
+    static volatile float _windowHours = 0.0f; // Real length of the accumulation window, which is a whole number of half line cycles
+    static float _readingWindowHours = 0.0f; // _windowHours of the window being read. Meter task only
     // Line V1 is wired to. Written at boot and under _configMutex, read lock-free (aligned 32-bit enum).
     static volatile Phase _voltagePhase = DEFAULT_VOLTAGE_PHASE;
     // NVS holds _voltagePhase. False before the boot load and after a boot that could not store the value it derived.
@@ -769,11 +770,19 @@ namespace Ade7953
             return false;
         }
 
-        // The chip ends the running window with the old length, and one more may end before LINECYC is written
+        // REST and shadow can call this together: two changes must not mix their LINECYC, _windowHours and NVS writes
+        if (!acquireMutex(&_configMutex, CONFIG_MUTEX_TIMEOUT_MS)) {
+            LOG_ERROR("Failed to acquire config mutex for setSampleTime");
+            return false;
+        }
+
+        // The chip ends the running window with the old length, and one more may end before LINECYC is written.
+        // Must be set before _windowHours changes, see _handleCycendInterrupt.
         _windowsToIgnore = 2;
         _sampleTime = sampleTime;
         _updateSampleTime();
         _saveSampleTimeToPreferences();
+        releaseMutex(&_configMutex);
 
         return true;
     }
@@ -2207,6 +2216,9 @@ namespace Ade7953
         LOG_VERBOSE("Line cycle end detected on Channel A");
         statistics.ade7953TotalHandledInterrupts++;
 
+        // Copy before the check: setSampleTime sets _windowsToIgnore before the new length, so a reading that
+        // passes the check has the length its energy was measured with
+        _readingWindowHours = _windowHours;
         if (_windowsToIgnore > 0) {
             _windowsToIgnore = _windowsToIgnore - 1;
             _hasToSkipReading = true;
@@ -4315,7 +4327,7 @@ namespace Ade7953
 
         // Use the window length instead of deltaMillis: the energy registers cover exactly that window (whole half line cycles),
         // so the power does not depend on how late the ESP32 reads them
-        const float windowHours = _windowHours;
+        const float windowHours = _readingWindowHours;
         activePower = windowHours > 0.0f ? activeEnergy / windowHours : 0.0f; // W
         reactivePower = windowHours > 0.0f ? reactiveEnergy / windowHours : 0.0f; // VAR
         apparentPower = windowHours > 0.0f ? apparentEnergy / windowHours : 0.0f; // VA
