@@ -2394,21 +2394,30 @@ namespace CustomServer
 
             _sendJsonResponse(request, doc); });
 
-        // Set system time (for devices without internet connectivity)
-        server.on(
+        // Set system time (for devices without internet connectivity).
+        //
+        // A JSON body handler, NOT the raw server.on(...onBody) form this used to be. That form
+        // runs its body callback from handleBody() DURING body parsing, before the request ever
+        // reaches _runMiddlewareChain() - so digest auth, the per-source lockout and the
+        // default-password guard all fired only AFTER setUnixTime() had already stepped the
+        // clock. An unauthenticated LAN (or SoftAP) host could move the device clock and, with
+        // it, the timestamps the device then stamps on its own telemetry inside the cloud's
+        // freshness window; the masking 401 came back afterwards, once the damage was done.
+        // (The OTA, restore and file-upload routes face the same ordering and defend themselves
+        // with _rejectUploadIfNotPermitted(); this was the one state-changing body handler that
+        // did not.) AsyncCallbackJsonWebHandler only buffers the body during parsing and runs
+        // this callback after the middleware chain, so authentication comes first.
+        static AsyncCallbackJsonWebHandler *setSystemTimeHandler = new AsyncCallbackJsonWebHandler(
             "/api/v1/system/time",
-            HTTP_POST,
-            [](AsyncWebServerRequest *request) {},
-            NULL,
-            [](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total)
+            [](AsyncWebServerRequest *request, JsonVariant &json)
             {
-                if (!_validateRequest(request, "POST")) return;
+                if (!_validateRequest(request, "POST", HTTP_MAX_CONTENT_LENGTH_SYSTEM_TIME)) return;
 
                 SpiRamAllocator allocator;
                 JsonDocument doc(&allocator);
-                DeserializationError error = deserializeJson(doc, data, len);
+                doc.set(json);
 
-                if (error || !doc["unixTime"].is<uint64_t>())
+                if (!doc["unixTime"].is<uint64_t>())
                 {
                     _sendErrorResponse(request, HTTP_CODE_BAD_REQUEST, "Invalid JSON. Required: {\"unixTime\": <unix_seconds>}");
                     return;
@@ -2434,6 +2443,7 @@ namespace CustomServer
                     _sendErrorResponse(request, HTTP_CODE_BAD_REQUEST, "Failed to set time. Value out of valid range.");
                 }
             });
+        server.addHandler(setSystemTimeHandler);
     }
 
     // === NETWORK MANAGEMENT ENDPOINTS ===
