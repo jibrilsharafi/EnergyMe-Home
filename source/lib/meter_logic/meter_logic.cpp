@@ -244,4 +244,16 @@ int32_t signExtendRegister(uint32_t raw, uint8_t nBits) {
     return (int32_t)(raw - (signBit << 1));
 }
 
+// ----------------------------------------------------------------------------
+// Accumulation window
+// ----------------------------------------------------------------------------
+uint32_t sampleTimeToHalfCycles(uint64_t sampleTimeMs, uint16_t lineFrequency) {
+    return (uint32_t)(sampleTimeMs * lineFrequency * 2 / 1000);
+}
+
+float halfCyclesToHours(uint32_t halfCycles, uint16_t lineFrequency) {
+    if (lineFrequency == 0) return 0.0f;
+    return float(halfCycles) / (2.0f * float(lineFrequency)) / 3600.0f;
+}
+
 } // namespace MeterLogic

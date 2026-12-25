@@ -936,7 +936,7 @@ static bool _applyMeter(JsonObjectConst delta, JsonObject reported) {
             reported["sample_time"] = Ade7953::getSampleTime();
             applied = true;
         } else {
-            LOG_WARNING("Rejected sample_time (not a positive integer >= minimum)");
+            LOG_WARNING("Rejected sample_time (not an integer within the allowed range)");
         }
     }
 

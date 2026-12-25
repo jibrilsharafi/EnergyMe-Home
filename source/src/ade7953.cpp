@@ -31,7 +31,8 @@ namespace Ade7953
     static uint8_t _interruptPin;
 
     // Timing and measurement variables
-    static uint64_t _sampleTime; // in milliseconds, time between linecycles readings
+    static uint64_t _sampleTime; // in milliseconds, requested time between linecycles readings
+    static float _windowHours = 0.0f; // Real length of the accumulation window, which is a whole number of half line cycles
     // Line V1 is wired to. Written at boot and under _configMutex, read lock-free (aligned 32-bit enum).
     static volatile Phase _voltagePhase = DEFAULT_VOLTAGE_PHASE;
     // NVS holds _voltagePhase. False before the boot load and after a boot that could not store the value it derived.
@@ -761,6 +762,10 @@ namespace Ade7953
         if (_refusedWhilePassive()) return false;
         if (sampleTime < MINIMUM_SAMPLE_TIME) {
             LOG_WARNING("Sample time %llu is below minimum %llu", sampleTime, MINIMUM_SAMPLE_TIME);
+            return false;
+        }
+        if (sampleTime > MAXIMUM_SAMPLE_TIME) {
+            LOG_WARNING("Sample time %llu is above maximum %llu", sampleTime, MAXIMUM_SAMPLE_TIME);
             return false;
         }
 
@@ -4136,9 +4141,9 @@ namespace Ade7953
     /*
     Every channel is read from the ADE7953 energy registers (AENERGY, RENERGY,
     APENERGY). In line cycle accumulation mode they latch one whole window
-    (_sampleTime, an integer number of half line cycles) at each CYCEND and hold
+    (_windowHours, an integer number of half line cycles) at each CYCEND and hold
     it until the next, so a reading integrates a fixed window instead of sampling
-    live registers, harmonics included. Power is energy / _sampleTime, PF is P/S
+    live registers, harmonics included. Power is energy / _windowHours, PF is P/S
     with the sign of Q (positive = inductive, datasheet "Sign of Reactive Power
     Calculation"), current is S/V. The window after a mux switch spans the
     transition and is skipped, so channel 0 reads every 200 ms and the others
@@ -4308,12 +4313,12 @@ namespace Ade7953
             voltage = _v1Voltage * voltageMultiplier;
         }
 
-        // We use sample time instead of _deltaMillis because the energy readings are over whole line cycles (defined by the sample time)
-        // Thus, extracting the power from energy divided by linecycle is more stable (does not care about ESP32 slowing down) and accurate
-        float deltaHoursSampleTime = float(_sampleTime) / 1000.0f / 3600.0f; // Convert milliseconds to hours | ENSURE THEY ARE FLOAT: YOU LOST A LOT OF TIME DEBUGGING THIS!!!
-        activePower = deltaHoursSampleTime > 0.0f ? activeEnergy / deltaHoursSampleTime : 0.0f; // W
-        reactivePower = deltaHoursSampleTime > 0.0f ? reactiveEnergy / deltaHoursSampleTime : 0.0f; // VAR
-        apparentPower = deltaHoursSampleTime > 0.0f ? apparentEnergy / deltaHoursSampleTime : 0.0f; // VA
+        // Use the window length instead of deltaMillis: the energy registers cover exactly that window (whole half line cycles),
+        // so the power does not depend on how late the ESP32 reads them
+        const float windowHours = _windowHours;
+        activePower = windowHours > 0.0f ? activeEnergy / windowHours : 0.0f; // W
+        reactivePower = windowHours > 0.0f ? reactiveEnergy / windowHours : 0.0f; // VAR
+        apparentPower = windowHours > 0.0f ? apparentEnergy / windowHours : 0.0f; // VA
         // Known, not corrected on purpose: a small load on the mux, read right after a much bigger one, gets
         // VA, VAh and current too high and PF too low (e.g. 22 VA instead of 10 after 2000). The chip filters
         // the squared current, and the square root magnifies the little that the previous channel leaves in
@@ -4337,8 +4342,8 @@ namespace Ade7953
         // the configured phase. Only consumed while the setup check window is open.
         // Held here and handed over once the reading is committed (end of this function), so a
         // reading discarded later never counts and its gap is not booked twice.
-        const float phaseCheckActive = deltaHoursSampleTime > 0.0f ? rawActiveEnergy / deltaHoursSampleTime : 0.0f;
-        const float phaseCheckReactive = deltaHoursSampleTime > 0.0f ? rawReactiveEnergy / deltaHoursSampleTime : 0.0f;
+        const float phaseCheckActive = windowHours > 0.0f ? rawActiveEnergy / windowHours : 0.0f;
+        const float phaseCheckReactive = windowHours > 0.0f ? rawReactiveEnergy / windowHours : 0.0f;
         const float phaseCheckCurrent = currentRms;
 
         // Synthetic no-load for the whole off-phase reading. The chip gates P1 and Q1
@@ -4574,7 +4579,7 @@ namespace Ade7953
         // In this way, we can avoid worrying about setting up thresholds (which are always specific to one case)
         // and instead use this feature to really discard zero-power readings.
         // Energy integrates power over the ACTUAL elapsed time (deltaMillis), not the fixed
-        // _sampleTime. This self-corrects any repeated read now that reads are non-destructive
+        // window length. This self-corrects any repeated read now that reads are non-destructive
         // (RSTREAD off): two reads of one window add P*~200ms then P*~5ms ~= one true window, so a
         // double-service does not double-count energy (it only yields a duplicate power sample).
         if (activeEnergy > 0) { // Increment imported
@@ -4818,15 +4823,19 @@ namespace Ade7953
         Preferences preferences;
         if (!preferences.begin(PREFERENCES_NAMESPACE_ADE7953, true)) {
             LOG_ERROR("Failed to open Preferences for loading sample time");
+            // Not saved: the stored value may be fine, only unreadable now
+            _sampleTime = DEFAULT_SAMPLE_TIME;
+            _updateSampleTime();
             return;
         }
         uint64_t sampleTime = preferences.getULong64(CONFIG_SAMPLE_TIME_KEY, DEFAULT_SAMPLE_TIME);
         preferences.end();
         
-        setSampleTime(sampleTime);
+        // Older firmware stored values that are now refused, and without a sample time every power reads 0
+        if (!setSampleTime(sampleTime)) setSampleTime(DEFAULT_SAMPLE_TIME);
 
         char sampleTimeHuman[DURATION_FORMAT_BUFFER_SIZE];
-        DurationFormat::humanizeDuration(sampleTime, sampleTimeHuman, sizeof(sampleTimeHuman));
+        DurationFormat::humanizeDuration(_sampleTime, sampleTimeHuman, sizeof(sampleTimeHuman));
         LOG_DEBUG("Loaded sample time %s from preferences", sampleTimeHuman);
     }
 
@@ -4961,12 +4970,16 @@ namespace Ade7953
             _lineFrequency = 60; // If valid frequency and close to 60 Hz, set to 60 Hz
         }
 
-        uint64_t calculatedLinecyc = _sampleTime * _lineFrequency * 2 / 1000;
-        _setLinecyc((uint32_t)calculatedLinecyc);
+        // _setLinecyc clamps silently, which would make _windowHours wrong
+        static_assert(MINIMUM_SAMPLE_TIME * 50 * 2 / 1000 >= ADE7953_MIN_LINECYC, "Minimum sample time below the LINECYC limit");
+        static_assert(MAXIMUM_SAMPLE_TIME * 60 * 2 / 1000 <= ADE7953_MAX_LINECYC, "Maximum sample time above the LINECYC limit");
+        const uint32_t halfCycles = MeterLogic::sampleTimeToHalfCycles(_sampleTime, _lineFrequency);
+        _setLinecyc(halfCycles);
+        _windowHours = MeterLogic::halfCyclesToHours(halfCycles, _lineFrequency);
 
         char sampleTimeHuman[DURATION_FORMAT_BUFFER_SIZE];
         DurationFormat::humanizeDuration(_sampleTime, sampleTimeHuman, sizeof(sampleTimeHuman));
-        LOG_DEBUG("Successfully updated sample time to %s (%llu line cycles) with grid frequency %u Hz", sampleTimeHuman, calculatedLinecyc, _lineFrequency);
+        LOG_DEBUG("Successfully updated sample time to %s (%lu half line cycles) with grid frequency %u Hz", sampleTimeHuman, halfCycles, _lineFrequency);
     }
 
     // ADE7953 register reading functions

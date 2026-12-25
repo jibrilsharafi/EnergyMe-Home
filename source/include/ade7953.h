@@ -112,6 +112,7 @@
 #define DEFAULT_CONFIG_REGISTER 0b1010000100001100 // Bits 2, 3 (line accumulation for PF), 8 (CRC), 13:12=10b (ZX_EDGE: positive-going zero crossings only; does not affect linecyc), 15 (HPF enabled, COMM_LOCK disabled)
 #define DEFAULT_IRQENA_REGISTER 0b00001101001100000000000000 // ZXTO (bit 14, grid-loss detection), ZXV (bit 15, grid frequency), CYCEND (bit 18), Reset (bit 20, mandatory), CRC change (bit 21)
 #define MINIMUM_SAMPLE_TIME 200ULL // The settling time of the ADE7953 is 200 ms, so reading faster than this makes little sense
+#define MAXIMUM_SAMPLE_TIME 8000ULL // Must fit in ADE7953_MAX_LINECYC at 60 Hz too, where 1000 half line cycles last 8.3 s
 
 // ZXTOUT reloads on the raw zero-crossing (both edges), independent of ZX_EDGE, so
 // the normal reload interval is a half line cycle (~10ms @ 50Hz). 15ms clears the
@@ -270,8 +271,8 @@
 #define MINIMUM_POWER_FACTOR 0.10f // Measuring such low power factors is virtually impossible with such CTs
 #define POLARITY_DETECT_VOTE_THRESHOLD 5 // Net consistent-sign votes (over conducting samples) needed to decide CT orientation. Magnitude-independent, so a steady -4 W reversed CT is caught like a -4 kW one
 #define POLARITY_DETECT_MAX_CONDUCTING_READS 40 // Give up CT-reversal detection after this many CONDUCTING reads without a decision (only trips on a sign-oscillating channel; a no-load channel waits indefinitely)
-#define ADE7953_MIN_LINECYC 10UL // Below this the readings are unstable (200 ms)
-#define ADE7953_MAX_LINECYC 1000UL // Above this too much time passes (20 seconds)
+#define ADE7953_MIN_LINECYC 10UL // In half line cycles. Below this the readings are unstable (100 ms at 50 Hz)
+#define ADE7953_MAX_LINECYC 1000UL // In half line cycles. Above this too much time passes (10 s at 50 Hz)
 #define INVALID_SPI_READ_WRITE 0xDEADDEAD // Custom, used to indicate an invalid SPI read/write operation
 
 // ADE7953 Smart Failure Detection
