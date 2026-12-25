@@ -4314,16 +4314,15 @@ namespace Ade7953
         activePower = deltaHoursSampleTime > 0.0f ? activeEnergy / deltaHoursSampleTime : 0.0f; // W
         reactivePower = deltaHoursSampleTime > 0.0f ? reactiveEnergy / deltaHoursSampleTime : 0.0f; // VAR
         apparentPower = deltaHoursSampleTime > 0.0f ? apparentEnergy / deltaHoursSampleTime : 0.0f; // VA
-        // Known and accepted: a small load on a muxed channel read right after a much bigger one gets VA
-        // (so also VAh, current and PF) too high, by up to about 1% of the VA of the bigger one, e.g. 22 VA
-        // instead of 10 after 2000. The chip filters the squared current, and the square root magnifies what
-        // the previous channel leaves in the filter after the purge window: 0.1% of the square is 3% of the
-        // current. P and Q have no square root, so there the leftover is negligible. The one effect on W is
-        // that the higher VA can push the PF of a very small load below MINIMUM_POWER_FACTOR, which zeroes it.
-        // Not corrected on purpose, the gain is too small for the risk. A second purge window would cost a
-        // third of the muxed readings. V x IRMS at the end of the window is closer for a steady load, but
-        // wrong for one that switches inside the window, and if the PF check below used it, a channel with no
-        // load could publish about 1 W that is not there.
+        // Known, not corrected on purpose: a small load on the mux, read right after a much bigger one, gets
+        // VA, VAh and current too high and PF too low (e.g. 22 VA instead of 10 after 2000). The chip filters
+        // the squared current, and the square root magnifies the little that the previous channel leaves in
+        // the filter after the purge window. W and var have no square root, so they are fine, except that the
+        // low PF can make the check below zero a very small load. The gain is not worth the risk, and the easy
+        // fixes are traps:
+        // - A second purge window costs a third of the muxed readings.
+        // - V x IRMS at the end of the window is wrong if the load switches inside the window. It must not
+        //   feed the PF check below: a channel with no load could publish about 1 W.
 
         // It is faster and more consistent to compute the values rather than reading them from the ADE7953
         if (apparentPower == 0.0f) powerFactor = 0.0f; // Avoid division by zero
