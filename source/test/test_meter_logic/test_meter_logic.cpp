@@ -1324,6 +1324,26 @@ void test_watchdog_after_successful_forced_read_keys_off_the_read(void) {
 }
 
 // ============================================================================
+// Accumulation window
+// ============================================================================
+
+void test_window_matches_sample_time_on_whole_half_cycles(void) {
+    TEST_ASSERT_EQUAL_UINT32(20, sampleTimeToHalfCycles(200, 50));
+    TEST_ASSERT_EQUAL_UINT32(24, sampleTimeToHalfCycles(200, 60));
+    TEST_ASSERT_EQUAL_UINT32(800, sampleTimeToHalfCycles(8000, 50));
+    TEST_ASSERT_EQUAL_UINT32(960, sampleTimeToHalfCycles(8000, 60));
+    TEST_ASSERT_FLOAT_WITHIN(1e-9f, 0.2f / 3600.0f, halfCyclesToHours(20, 50));
+    TEST_ASSERT_FLOAT_WITHIN(1e-9f, 0.2f / 3600.0f, halfCyclesToHours(24, 60));
+}
+
+void test_window_is_the_whole_half_cycles_inside_the_sample_time(void) {
+    // 209 ms holds 20 half cycles at 50 Hz: the window is 200 ms
+    TEST_ASSERT_EQUAL_UINT32(20, sampleTimeToHalfCycles(209, 50));
+    TEST_ASSERT_EQUAL_UINT32(25, sampleTimeToHalfCycles(209, 60));
+    TEST_ASSERT_FLOAT_WITHIN(1e-9f, 0.2f / 3600.0f, halfCyclesToHours(sampleTimeToHalfCycles(209, 50), 50));
+}
+
+// ============================================================================
 // runner
 // ============================================================================
 
@@ -1429,6 +1449,8 @@ int main(int, char **) {
     RUN_TEST(test_watchdog_discarded_forced_read_books_on_the_next);
     RUN_TEST(test_watchdog_fires_once_per_gap_while_reads_keep_failing);
     RUN_TEST(test_watchdog_after_successful_forced_read_keys_off_the_read);
+    RUN_TEST(test_window_matches_sample_time_on_whole_half_cycles);
+    RUN_TEST(test_window_is_the_whole_half_cycles_inside_the_sample_time);
 
     return UNITY_END();
 }

@@ -216,4 +216,13 @@ bool hasUnhandledIrqBits(int32_t statusA, int32_t handledMask);
 // Xtensa it evaluated to 1 and made every negative 32-bit read one LSB low.)
 int32_t signExtendRegister(uint32_t raw, uint8_t nBits);
 
+// ============================================================================
+// Accumulation window
+// ============================================================================
+// The chip accumulates energy over whole half line cycles, so the window can be a
+// little shorter than the requested sample time (209 ms at 50 Hz is a 200 ms window).
+// Power must be computed on the window, not on the request.
+uint32_t sampleTimeToHalfCycles(uint64_t sampleTimeMs, uint16_t lineFrequency);
+float halfCyclesToHours(uint32_t halfCycles, uint16_t lineFrequency);
+
 } // namespace MeterLogic

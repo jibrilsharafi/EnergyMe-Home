@@ -3494,9 +3494,9 @@ paths:
               properties:
                 sampleTime:
                   type: integer
-                  description: Sample time in milliseconds
+                  description: Sample time in milliseconds. The meter measures over whole half line cycles, so it rounds down to them (10 ms at 50 Hz).
                   minimum: 200
-                  maximum: 20000
+                  maximum: 8000
                   example: 1000
       responses:
         '200':
