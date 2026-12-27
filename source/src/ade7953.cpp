@@ -1017,6 +1017,7 @@ namespace Ade7953
 
         _recalculateWeights();
 
+        const ChannelRole newRole = _channelData[channelIndex].role; // not the requested one: a blocked write changes nothing
         releaseMutex(&_channelDataMutex);
 
         _updateChannelData(channelIndex);
@@ -1025,10 +1026,10 @@ namespace Ade7953
         SetupCheck::onConfigWrite(channelIndex);
 
         // Detect role change
-        bool detected = (oldRole != channelData.role);
+        bool detected = (oldRole != newRole);
         if (detected) {
             LOG_DEBUG("Channel %u role changed: %s -> %s",
-                     channelIndex, channelRoleToString(oldRole), channelRoleToString(channelData.role));
+                     channelIndex, channelRoleToString(oldRole), channelRoleToString(newRole));
         }
         if (roleChanged) *roleChanged = detected;
 
