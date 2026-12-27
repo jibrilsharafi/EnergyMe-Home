@@ -131,6 +131,7 @@ namespace Ade7953
     static volatile float _v1Voltage = 0.0f; // V1 RMS, never scaled by a channel's split-phase multiplier
     static SemaphoreHandle_t _meterValuesMutex = NULL;
     static SemaphoreHandle_t _channelDataMutex = NULL;
+    static SemaphoreHandle_t _channelWriteMutex = NULL; // Held from the group rule check to the last write it allowed. Taken before the others
 
     // FreeRTOS task handles and control flags
     static TaskHandle_t _meterReadingTaskHandle = NULL;
@@ -234,10 +235,10 @@ namespace Ade7953
     static bool _saveChannelDataToPreferences(uint8_t channelIndex);
     static void _updateChannelData(uint8_t channelIndex);
     static void _armPolarityLocked(uint8_t channelIndex, bool pending);
-    static bool _validateChannelDataJson(const JsonDocument &jsonDocument, bool partial = false);
-    static bool _groupAcceptsRole(const ChannelData &candidate, const ChannelData *channels);
-    static bool _writeChannelFromJson(const JsonDocument &jsonDocument, bool partial, bool *roleChanged);
-    static void _overlayChannelJson(const JsonDocument &jsonDocument, ChannelData &channelData, bool partial);
+    static bool _validateChannelDataJson(JsonVariantConst json, bool partial);
+    static bool _writeChannelFromJson(JsonVariantConst json, bool partial, bool *roleChanged);
+    static uint32_t _settleChannelWrites(JsonArrayConst writes, bool partial, bool &complete);
+    static bool _writeChannelsOrNone(JsonArrayConst writes, bool partial, uint32_t *roleChangedMask);
     static void _calculateLsbValues(CtSpecification &ctSpec);
 
     // Energy data management
@@ -1186,40 +1187,25 @@ namespace Ade7953
     }
 
     bool setChannelDataFromJson(const JsonDocument &jsonDocument, bool partial, bool* roleChanged) {
-        if (_refusedWhilePassive()) return false;
-        if (!_validateChannelDataJson(jsonDocument, partial)) {
-            LOG_WARNING("Invalid channel data JSON. Skipping setting data");
-            return false;
-        }
-
-        // A write that cannot change the group rule's outcome is not checked against it
-        if (!partial || jsonDocument["active"].is<bool>() || jsonDocument["groupLabel"].is<const char*>() ||
-            jsonDocument["role"].is<const char*>()) {
-            uint8_t channelIndex = jsonDocument["index"].as<uint8_t>();
-            if (!acquireMutex(&_channelDataMutex)) {
-                LOG_ERROR("Failed to acquire mutex for group validation");
-                return false;
-            }
-            ChannelData candidate = _channelData[channelIndex];
-            _overlayChannelJson(jsonDocument, candidate, partial);
-            bool accepted = _groupAcceptsRole(candidate, _channelData);
-            releaseMutex(&_channelDataMutex);
-            if (!accepted) return false;
-        }
-
-        return _writeChannelFromJson(jsonDocument, partial, roleChanged);
+        SpiRamAllocator allocator;
+        JsonDocument writes(&allocator);
+        uint32_t roleChangedMask = 0;
+        const bool written = writes.add(jsonDocument) && !writes.overflowed() &&
+                             _writeChannelsOrNone(writes.as<JsonArrayConst>(), partial, &roleChangedMask);
+        if (roleChanged) *roleChanged = roleChangedMask != 0;
+        return written;
     }
 
     // Overlays a validated JSON on the channel as it is now, and applies it.
-    bool _writeChannelFromJson(const JsonDocument &jsonDocument, bool partial, bool *roleChanged) {
-        uint8_t channelIndex = jsonDocument["index"].as<uint8_t>();
+    bool _writeChannelFromJson(JsonVariantConst json, bool partial, bool *roleChanged) {
+        uint8_t channelIndex = json["index"].as<uint8_t>();
         ChannelData channelData(channelIndex);
         if (!getChannelData(channelData, channelIndex)) {
             LOG_WARNING("Failed to get channel data from JSON for channel %u", channelIndex);
             return false;
         }
 
-        channelDataFromJson(jsonDocument, channelData, partial);
+        channelDataFromJson(json, channelData, partial);
 
         if (!setChannelData(channelData, channelIndex, roleChanged)) {
             LOG_WARNING("Failed to set channel data from JSON for channel %u", channelIndex);
@@ -1253,7 +1239,7 @@ namespace Ade7953
         LOG_VERBOSE("Successfully converted channel data to JSON for channel %u", channelData.index);
     }
 
-    void channelDataFromJson(const JsonDocument &jsonDocument, ChannelData &channelData, bool partial) {
+    void channelDataFromJson(JsonVariantConst jsonDocument, ChannelData &channelData, bool partial) {
         // Transient flags are runtime-only and never carried in/out via JSON.
         channelData._pendingPriorityRead = false;
         channelData._pendingPolarityCheck = false;
@@ -2058,6 +2044,8 @@ namespace Ade7953
             deleteMutex(&_meterValuesMutex);
         }
         LOG_DEBUG("Meter values mutex created successfully");
+
+        if (!createMutexIfNeeded(&_channelWriteMutex)) LOG_ERROR("Failed to create channel write mutex"); // channel writes are then refused
 
         if (!createMutexIfNeeded(&_channelDataMutex)) {
             LOG_ERROR("Failed to create channel data mutex");
@@ -3520,133 +3508,99 @@ namespace Ade7953
         }
     }
 
-    // Whether `candidate` keeps the group rule among `channels`, where it replaces its own entry.
-    bool _groupAcceptsRole(const ChannelData &candidate, const ChannelData *channels) {
-        ChannelGroups::Member members[MAX_CHANNEL_COUNT];
-        _toGroupMembers(channels, members);
-        members[candidate.index] = {candidate.active, candidate.role, candidate.groupLabel};
-
-        const int other = ChannelGroups::findRoleConflict(members, globalHwProfile->totalChannelCount, candidate.index);
-        if (other < 0) return true;
-        LOG_WARNING("Group '%s' role mismatch: channel %d is %s, but channel %u would be %s",
-                    candidate.groupLabel, other, channelRoleToString(members[other].role),
-                    candidate.index, channelRoleToString(candidate.role));
-        return false;
-    }
-
-    // The channel a write leads to. setChannelData drops a write that disables channel 0.
-    void _overlayChannelJson(const JsonDocument &jsonDocument, ChannelData &channelData, bool partial) {
-        const ChannelData before = channelData;
-        channelDataFromJson(jsonDocument, channelData, partial);
-        if (channelData.index == 0 && !channelData.active) channelData = before;
-    }
-
-    static bool _copyChannelData(ChannelData *out) {
-        if (!acquireMutex(&_channelDataMutex)) {
-            LOG_ERROR("Failed to acquire mutex to copy the channel data");
-            return false;
-        }
-        for (uint8_t i = 0; i < globalHwProfile->totalChannelCount; i++) out[i] = _channelData[i];
-        releaseMutex(&_channelDataMutex);
-        return true;
-    }
-
-    bool setAllChannelDataFromJson(JsonArrayConst channels, uint32_t *roleChangedMask) {
-        if (roleChangedMask) *roleChangedMask = 0;
-        if (_refusedWhilePassive()) return false;
-        static ChannelData *endState = nullptr;  // web server task only; PSRAM, allocated once
-        if (!endState) {
-            void *mem = heap_caps_malloc(sizeof(ChannelData) * MAX_CHANNEL_COUNT, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            if (!mem) return false;
-            endState = new (mem) ChannelData[MAX_CHANNEL_COUNT];
-        }
-        if (!_copyChannelData(endState)) return false;
-
-        // Pass 1: every element on its own, and the end state they lead to.
-        bool valid = true;
-        for (JsonVariantConst element : channels) {
-            SpiRamAllocator allocator;
-            JsonDocument doc(&allocator);
-            doc.set(element);
-            valid = _validateChannelDataJson(doc, false);
-            if (!valid) break;
-            _overlayChannelJson(doc, endState[doc["index"].as<uint8_t>()], false);
-        }
-        // Pass 2: the group rule against that end state, not the half-applied one, before anything
-        // is written: otherwise a group changing role would fail on its first channel.
-        for (JsonVariantConst element : channels) {
-            if (!valid) break;
-            valid = _groupAcceptsRole(endState[element["index"].as<uint8_t>()], endState);
-        }
-        if (!valid) {
-            LOG_WARNING("Bulk channel write refused: an element is invalid, nothing was written");
-            return false;
-        }
-        // Pass 3: apply.
-        for (JsonVariantConst element : channels) {
-            SpiRamAllocator allocator;
-            JsonDocument doc(&allocator);
-            doc.set(element);
-            bool roleChanged = false;
-            if (!_writeChannelFromJson(doc, false, &roleChanged)) return false;
-            if (roleChanged && roleChangedMask) *roleChangedMask |= (1UL << doc["index"].as<uint8_t>());
-        }
-        return true;
-    }
-
-    uint32_t patchChannelDataFromJson(JsonArrayConst patches) {
-        if (_refusedWhilePassive()) return 0;
+    // Which channels of `writes` can be written: valid on their own, and keeping the group rule in the
+    // configuration the whole array leads to (ChannelGroups::settle). `complete` when all of them can.
+    uint32_t _settleChannelWrites(JsonArrayConst writes, bool partial, bool &complete) {
+        complete = false;
         void *mem = heap_caps_malloc(sizeof(ChannelData) * MAX_CHANNEL_COUNT * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!mem) {
-            LOG_ERROR("Failed to allocate the channel data of a patch");
+            LOG_ERROR("Failed to allocate the channel data of a write");
             return 0;
         }
         ChannelData *live = new (mem) ChannelData[MAX_CHANNEL_COUNT * 2];
         ChannelData *wanted = live + MAX_CHANNEL_COUNT;
+        const uint8_t count = globalHwProfile->totalChannelCount;
+
+        if (!acquireMutex(&_channelDataMutex)) {
+            LOG_ERROR("Failed to acquire mutex to copy the channel data");
+            heap_caps_free(mem);
+            return 0;
+        }
+        for (uint8_t i = 0; i < count; i++) wanted[i] = live[i] = _channelData[i];
+        releaseMutex(&_channelDataMutex);
 
         uint32_t mask = 0;
-        if (_copyChannelData(live)) {
-            for (uint8_t i = 0; i < globalHwProfile->totalChannelCount; i++) wanted[i] = live[i];
-
-            for (JsonVariantConst patch : patches) {
-                SpiRamAllocator allocator;
-                JsonDocument doc(&allocator);
-                doc.set(patch);
-                if (!_validateChannelDataJson(doc, true)) {
-                    LOG_WARNING("Channel %u patch refused", doc["index"].as<uint8_t>());
-                    continue;
-                }
-                const uint8_t channelIndex = doc["index"].as<uint8_t>();
-                _overlayChannelJson(doc, wanted[channelIndex], true);
-                mask |= 1UL << channelIndex;
+        complete = true;
+        for (JsonVariantConst write : writes) {
+            if (!_validateChannelDataJson(write, partial)) {
+                complete = false;
+                continue;
             }
+            const uint8_t channelIndex = write["index"].as<uint8_t>();
+            channelDataFromJson(write, wanted[channelIndex], partial);
+            // setChannelData drops a write that disables channel 0
+            if (channelIndex == 0 && !wanted[0].active) wanted[0] = live[0];
+            mask |= 1UL << channelIndex;
+        }
 
-            ChannelGroups::Member liveMembers[MAX_CHANNEL_COUNT];
-            ChannelGroups::Member wantedMembers[MAX_CHANNEL_COUNT];
-            _toGroupMembers(live, liveMembers);
-            _toGroupMembers(wanted, wantedMembers);
-            const uint32_t settled = ChannelGroups::settle(liveMembers, wantedMembers, globalHwProfile->totalChannelCount, mask);
-            for (uint8_t i = 0; i < globalHwProfile->totalChannelCount; i++) {
-                if ((mask & ~settled) & (1UL << i)) {
-                    LOG_WARNING("Channel %u patch refused: group '%s' would hold more than one role", i, wanted[i].groupLabel);
-                }
-            }
-            mask = settled;
+        ChannelGroups::Member liveMembers[MAX_CHANNEL_COUNT];
+        ChannelGroups::Member wantedMembers[MAX_CHANNEL_COUNT];
+        _toGroupMembers(live, liveMembers);
+        _toGroupMembers(wanted, wantedMembers);
+        const uint32_t settled = ChannelGroups::settle(liveMembers, wantedMembers, count, mask);
+        for (uint8_t i = 0; i < count; i++) {
+            if (!((mask & ~settled) & (1UL << i))) continue;
+            LOG_WARNING("Group '%s' role mismatch: channel %u would be %s and another active one would not",
+                        wanted[i].groupLabel, i, channelRoleToString(wanted[i].role));
+            complete = false;
         }
         heap_caps_free(mem);
+        return settled;
+    }
 
+    // Everything is checked before anything is written, so an invalid array changes nothing.
+    bool _writeChannelsOrNone(JsonArrayConst writes, bool partial, uint32_t *roleChangedMask) {
+        if (_refusedWhilePassive()) return false;
+        if (!acquireMutex(&_channelWriteMutex)) {
+            LOG_ERROR("Failed to acquire mutex for a channel write");
+            return false;
+        }
+        bool ok = false;
+        _settleChannelWrites(writes, partial, ok);
+        if (!ok) LOG_WARNING("Channel write refused, nothing was written");
+        for (JsonVariantConst write : writes) {
+            if (!ok) break;
+            bool roleChanged = false;
+            ok = _writeChannelFromJson(write, partial, &roleChanged);
+            if (roleChanged && roleChangedMask) *roleChangedMask |= (1UL << write["index"].as<uint8_t>());
+        }
+        releaseMutex(&_channelWriteMutex);
+        return ok;
+    }
+
+    bool setAllChannelDataFromJson(JsonArrayConst channels, uint32_t *roleChangedMask) {
+        if (roleChangedMask) *roleChangedMask = 0;
+        return _writeChannelsOrNone(channels, false, roleChangedMask);
+    }
+
+    uint32_t patchChannelDataFromJson(JsonArrayConst patches) {
+        if (_refusedWhilePassive()) return 0;
+        if (!acquireMutex(&_channelWriteMutex, CHANNEL_PATCH_MUTEX_TIMEOUT_MS)) {
+            LOG_ERROR("Failed to acquire mutex for a channel patch");
+            return 0;
+        }
+        bool complete = false;
+        uint32_t mask = _settleChannelWrites(patches, true, complete);
         for (JsonVariantConst patch : patches) {
             const uint8_t channelIndex = patch["index"].as<uint8_t>();
             if (channelIndex >= MAX_CHANNEL_COUNT || !(mask & (1UL << channelIndex))) continue;
-            SpiRamAllocator allocator;
-            JsonDocument doc(&allocator);
-            doc.set(patch);
-            if (!_writeChannelFromJson(doc, true, nullptr)) mask &= ~(1UL << channelIndex);
+            if (!_writeChannelFromJson(patch, true, nullptr)) mask &= ~(1UL << channelIndex);
         }
+        releaseMutex(&_channelWriteMutex);
         return mask;
     }
 
-    bool _validateChannelDataJson(const JsonDocument &jsonDocument, bool partial) {
+    bool _validateChannelDataJson(JsonVariantConst jsonDocument, bool partial) {
         if (!jsonDocument.is<JsonObjectConst>()) {
             LOG_WARNING("JSON is not an object");
             return false;
