@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: A channels delta applies as one write
-Active channels with exactly the same group label SHALL have the same role. The device SHALL check a `channels` delta against the configuration the whole delta leads to, not channel by channel. A channel that is invalid on its own, or that breaks the rule in that configuration, SHALL keep its current configuration, and the check SHALL be repeated without it until the remaining channels hold. Those SHALL be applied and reported. The ack nulls every channel of the delta, applied or not.
+Active channels with exactly the same group label SHALL have the same role. The device SHALL check a `channels` delta against the configuration the whole delta leads to, not channel by channel. A channel that is invalid on its own, or whose change of state, group label or role breaks the rule in that configuration, SHALL keep its current configuration, and the check SHALL be repeated without it until the remaining channels hold. A channel that keeps its state, group label and role SHALL NOT be refused by the rule. Those SHALL be applied and reported. The ack nulls every channel of the delta, applied or not.
 
 #### Scenario: A group changes role
 - **WHEN** a delta sets role `battery` on every active channel of a `load` group
@@ -18,3 +18,7 @@ Active channels with exactly the same group label SHALL have the same role. The 
 #### Scenario: Part of a group
 - **WHEN** a delta changes the role of one of two active channels of a group
 - **THEN** the channel is refused and keeps its role
+
+#### Scenario: Another edit beside a refused role
+- **WHEN** a delta changes the role of one channel of a group and the label of another
+- **THEN** the role is refused and the label is applied

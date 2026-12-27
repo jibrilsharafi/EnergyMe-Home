@@ -6,7 +6,9 @@ A `channels` delta that changes the role of a whole group is refused on every ch
 
 - A `channels` delta is written as one change: each channel is validated on its own, then the group rule is checked on the configuration the whole delta leads to.
 - A channel that cannot stand there keeps its current configuration, and so do the ones that relied on it. A group changes role whole or not at all; unrelated channels of the same delta are still applied. Not all-or-nothing, because the ack clears the whole delta: one bad field would lose every change queued while the device was offline.
-- One group rule for every write path: active channels with the same group label have the same role. An inactive channel is no longer checked against its group when it is written, and switching one on through `PATCH /api/v1/ade7953/channel` now is.
+- One group rule for every write path: active channels with the same group label have the same role. An inactive channel is no longer checked against its group when it is written, a channel that keeps its state, label and role is not either, and switching one on through `PATCH /api/v1/ade7953/channel` now is.
+- The check and the write are one step for the web server and MQTT tasks, so two writes at the same time cannot split a group.
+- A blocked write that would disable channel 0 no longer reports a role change, which reset the channel's energy and history.
 
 ## Capabilities
 

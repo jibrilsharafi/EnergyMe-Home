@@ -4,7 +4,7 @@
 
 ## 2. Firmware
 
-- [x] 2.1 One group rule for the single, bulk and shadow writes; no state shared between the web server and MQTT tasks
+- [x] 2.1 One group rule for the single, bulk and shadow writes; one write at a time between the web server and MQTT tasks
 - [x] 2.2 `channels` delta written as one change
 - [ ] 2.3 `pio run` for `esp32s3-dev` and `esp32s3-dev-pro`, full `pio test -e native`
 
