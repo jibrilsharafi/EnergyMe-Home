@@ -3,6 +3,7 @@
 
 #include "ade7953.h"
 #include "bootrecovery.h"
+#include "channel_groups.h"
 #include "setupcheck.h"
 #include "taskprofiler.h"
 #include "duration_format.h"
@@ -234,6 +235,9 @@ namespace Ade7953
     static void _updateChannelData(uint8_t channelIndex);
     static void _armPolarityLocked(uint8_t channelIndex, bool pending);
     static bool _validateChannelDataJson(const JsonDocument &jsonDocument, bool partial = false);
+    static bool _groupAcceptsRole(const ChannelData &candidate, const ChannelData *channels);
+    static bool _writeChannelFromJson(const JsonDocument &jsonDocument, bool partial, bool *roleChanged);
+    static void _overlayChannelJson(const JsonDocument &jsonDocument, ChannelData &channelData, bool partial);
     static void _calculateLsbValues(CtSpecification &ctSpec);
 
     // Energy data management
@@ -1187,13 +1191,27 @@ namespace Ade7953
             return false;
         }
 
-        uint8_t channelIndex = jsonDocument["index"].as<uint8_t>();
-
-        if (!isChannelValid(channelIndex)) {
-            LOG_WARNING("Invalid channel index: %u. Skipping setting data", channelIndex);
-            return false;
+        // A write that cannot change the group rule's outcome is not checked against it
+        if (!partial || jsonDocument["active"].is<bool>() || jsonDocument["groupLabel"].is<const char*>() ||
+            jsonDocument["role"].is<const char*>()) {
+            uint8_t channelIndex = jsonDocument["index"].as<uint8_t>();
+            if (!acquireMutex(&_channelDataMutex)) {
+                LOG_ERROR("Failed to acquire mutex for group validation");
+                return false;
+            }
+            ChannelData candidate = _channelData[channelIndex];
+            _overlayChannelJson(jsonDocument, candidate, partial);
+            bool accepted = _groupAcceptsRole(candidate, _channelData);
+            releaseMutex(&_channelDataMutex);
+            if (!accepted) return false;
         }
 
+        return _writeChannelFromJson(jsonDocument, partial, roleChanged);
+    }
+
+    // Overlays a validated JSON on the channel as it is now, and applies it.
+    bool _writeChannelFromJson(const JsonDocument &jsonDocument, bool partial, bool *roleChanged) {
+        uint8_t channelIndex = jsonDocument["index"].as<uint8_t>();
         ChannelData channelData(channelIndex);
         if (!getChannelData(channelData, channelIndex)) {
             LOG_WARNING("Failed to get channel data from JSON for channel %u", channelIndex);
@@ -3495,37 +3513,39 @@ namespace Ade7953
         return true;
     }
 
-    // While a bulk write validates and applies, the group/role rule is checked against the
-    // configuration the whole array leads to, not the half-applied one: otherwise changing a
-    // group's role fails on its first channel, after earlier channels were already written.
-    static ChannelData *_bulkEndState = nullptr;
-    static TaskHandle_t _bulkTask = nullptr; // a concurrent write from another task (shadow) sees the live state
+    static void _toGroupMembers(const ChannelData *channels, ChannelGroups::Member *members) {
+        for (uint8_t i = 0; i < globalHwProfile->totalChannelCount; i++) {
+            members[i] = {channels[i].active, channels[i].role, channels[i].groupLabel};
+        }
+    }
 
-    bool _validateGroupRoleConsistency(const char* groupLabel, uint8_t channelIndex, ChannelRole role) {
-        // Acquire mutex to safely read other channels
+    // Whether `candidate` keeps the group rule among `channels`, where it replaces its own entry.
+    bool _groupAcceptsRole(const ChannelData &candidate, const ChannelData *channels) {
+        ChannelGroups::Member members[MAX_CHANNEL_COUNT];
+        _toGroupMembers(channels, members);
+        members[candidate.index] = {candidate.active, candidate.role, candidate.groupLabel};
+
+        const int other = ChannelGroups::findRoleConflict(members, globalHwProfile->totalChannelCount, candidate.index);
+        if (other < 0) return true;
+        LOG_WARNING("Group '%s' role mismatch: channel %d is %s, but channel %u would be %s",
+                    candidate.groupLabel, other, channelRoleToString(members[other].role),
+                    candidate.index, channelRoleToString(candidate.role));
+        return false;
+    }
+
+    // The channel a write leads to. setChannelData drops a write that disables channel 0.
+    void _overlayChannelJson(const JsonDocument &jsonDocument, ChannelData &channelData, bool partial) {
+        const ChannelData before = channelData;
+        channelDataFromJson(jsonDocument, channelData, partial);
+        if (channelData.index == 0 && !channelData.active) channelData = before;
+    }
+
+    static bool _copyChannelData(ChannelData *out) {
         if (!acquireMutex(&_channelDataMutex)) {
-            LOG_ERROR("Failed to acquire mutex for group validation");
+            LOG_ERROR("Failed to acquire mutex to copy the channel data");
             return false;
         }
-        const ChannelData *view = (_bulkEndState && _bulkTask == xTaskGetCurrentTaskHandle()) ? _bulkEndState : _channelData;
-
-        // Check all other channels with same groupLabel
-        for (uint8_t i = 0; i < globalHwProfile->totalChannelCount; i++) {
-            if (i == channelIndex) continue;  // Skip self
-
-            // If another channel has same groupLabel, roles must match
-            // Inactive channels carry leftover labels and never measure: they constrain nothing.
-            if (view[i].active && strcmp(view[i].groupLabel, groupLabel) == 0) {
-                if (view[i].role != role) {
-                    LOG_WARNING("Group '%s' role mismatch: channel %u is %s, but channel %u would be %s",
-                               groupLabel, i, channelRoleToString(view[i].role),
-                               channelIndex, channelRoleToString(role));
-                    releaseMutex(&_channelDataMutex);
-                    return false;
-                }
-            }
-        }
-
+        for (uint8_t i = 0; i < globalHwProfile->totalChannelCount; i++) out[i] = _channelData[i];
         releaseMutex(&_channelDataMutex);
         return true;
     }
@@ -3539,42 +3559,90 @@ namespace Ade7953
             if (!mem) return false;
             endState = new (mem) ChannelData[MAX_CHANNEL_COUNT];
         }
-        if (!acquireMutex(&_channelDataMutex)) return false;
-        for (uint8_t i = 0; i < globalHwProfile->totalChannelCount; i++) endState[i] = _channelData[i];
-        releaseMutex(&_channelDataMutex);
+        if (!_copyChannelData(endState)) return false;
 
-        // Pass 1: shape and index of every element, and the end state they lead to.
-        for (JsonVariantConst element : channels) {
-            SpiRamAllocator allocator;
-            JsonDocument doc(&allocator);
-            doc.set(element);
-            if (!doc["index"].is<uint8_t>() || !isChannelValid(doc["index"].as<uint8_t>())) return false;
-            channelDataFromJson(doc, endState[doc["index"].as<uint8_t>()], false);
-        }
-        // Pass 2: validate every element against that end state, before anything is written.
-        _bulkTask = xTaskGetCurrentTaskHandle();
-        _bulkEndState = endState;
+        // Pass 1: every element on its own, and the end state they lead to.
         bool valid = true;
         for (JsonVariantConst element : channels) {
             SpiRamAllocator allocator;
             JsonDocument doc(&allocator);
             doc.set(element);
-            valid = valid && _validateChannelDataJson(doc, false);
+            valid = _validateChannelDataJson(doc, false);
+            if (!valid) break;
+            _overlayChannelJson(doc, endState[doc["index"].as<uint8_t>()], false);
+        }
+        // Pass 2: the group rule against that end state, not the half-applied one, before anything
+        // is written: otherwise a group changing role would fail on its first channel.
+        for (JsonVariantConst element : channels) {
+            if (!valid) break;
+            valid = _groupAcceptsRole(endState[element["index"].as<uint8_t>()], endState);
+        }
+        if (!valid) {
+            LOG_WARNING("Bulk channel write refused: an element is invalid, nothing was written");
+            return false;
         }
         // Pass 3: apply.
-        bool applied = valid;
         for (JsonVariantConst element : channels) {
-            if (!applied) break;
             SpiRamAllocator allocator;
             JsonDocument doc(&allocator);
             doc.set(element);
             bool roleChanged = false;
-            applied = setChannelDataFromJson(doc, false, &roleChanged);
+            if (!_writeChannelFromJson(doc, false, &roleChanged)) return false;
             if (roleChanged && roleChangedMask) *roleChangedMask |= (1UL << doc["index"].as<uint8_t>());
         }
-        _bulkEndState = nullptr;
-        if (!valid) LOG_WARNING("Bulk channel write refused: an element is invalid, nothing was written");
-        return applied;
+        return true;
+    }
+
+    uint32_t patchChannelDataFromJson(JsonArrayConst patches) {
+        if (_refusedWhilePassive()) return 0;
+        void *mem = heap_caps_malloc(sizeof(ChannelData) * MAX_CHANNEL_COUNT * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!mem) {
+            LOG_ERROR("Failed to allocate the channel data of a patch");
+            return 0;
+        }
+        ChannelData *live = new (mem) ChannelData[MAX_CHANNEL_COUNT * 2];
+        ChannelData *wanted = live + MAX_CHANNEL_COUNT;
+
+        uint32_t mask = 0;
+        if (_copyChannelData(live)) {
+            for (uint8_t i = 0; i < globalHwProfile->totalChannelCount; i++) wanted[i] = live[i];
+
+            for (JsonVariantConst patch : patches) {
+                SpiRamAllocator allocator;
+                JsonDocument doc(&allocator);
+                doc.set(patch);
+                if (!_validateChannelDataJson(doc, true)) {
+                    LOG_WARNING("Channel %u patch refused", doc["index"].as<uint8_t>());
+                    continue;
+                }
+                const uint8_t channelIndex = doc["index"].as<uint8_t>();
+                _overlayChannelJson(doc, wanted[channelIndex], true);
+                mask |= 1UL << channelIndex;
+            }
+
+            ChannelGroups::Member liveMembers[MAX_CHANNEL_COUNT];
+            ChannelGroups::Member wantedMembers[MAX_CHANNEL_COUNT];
+            _toGroupMembers(live, liveMembers);
+            _toGroupMembers(wanted, wantedMembers);
+            const uint32_t settled = ChannelGroups::settle(liveMembers, wantedMembers, globalHwProfile->totalChannelCount, mask);
+            for (uint8_t i = 0; i < globalHwProfile->totalChannelCount; i++) {
+                if ((mask & ~settled) & (1UL << i)) {
+                    LOG_WARNING("Channel %u patch refused: group '%s' would hold more than one role", i, wanted[i].groupLabel);
+                }
+            }
+            mask = settled;
+        }
+        heap_caps_free(mem);
+
+        for (JsonVariantConst patch : patches) {
+            const uint8_t channelIndex = patch["index"].as<uint8_t>();
+            if (channelIndex >= MAX_CHANNEL_COUNT || !(mask & (1UL << channelIndex))) continue;
+            SpiRamAllocator allocator;
+            JsonDocument doc(&allocator);
+            doc.set(patch);
+            if (!_writeChannelFromJson(doc, true, nullptr)) mask &= ~(1UL << channelIndex);
+        }
+        return mask;
     }
 
     bool _validateChannelDataJson(const JsonDocument &jsonDocument, bool partial) {
@@ -3664,16 +3732,6 @@ namespace Ade7953
                 if (!_validateStringField("groupLabel", groupLabel, NAME_BUFFER_SIZE)) {
                     return false;
                 }
-
-                // Group role consistency: get current or new role
-                ChannelRole role = _channelData[channelIndex].role;  // Default to current
-                if (jsonDocument["role"].is<const char*>()) {
-                    role = channelRoleFromString(jsonDocument["role"].as<const char*>());
-                }
-
-                if (!_validateGroupRoleConsistency(groupLabel, channelIndex, role)) {
-                    return false;
-                }
                 hasValidField = true;
             }
 
@@ -3681,17 +3739,6 @@ namespace Ade7953
             if (jsonDocument["role"].is<const char*>()) {
                 if (!isValidChannelRoleString(jsonDocument["role"].as<const char*>())) {
                     LOG_WARNING("Invalid role value: %s", jsonDocument["role"].as<const char*>());
-                    return false;
-                }
-
-                // Group role consistency: check with current or new groupLabel
-                const char* groupLabel = _channelData[channelIndex].groupLabel;  // Default to current
-                if (jsonDocument["groupLabel"].is<const char*>()) {
-                    groupLabel = jsonDocument["groupLabel"].as<const char*>();
-                }
-
-                ChannelRole role = channelRoleFromString(jsonDocument["role"].as<const char*>());
-                if (!_validateGroupRoleConsistency(groupLabel, channelIndex, role)) {
                     return false;
                 }
                 hasValidField = true;
@@ -3716,8 +3763,6 @@ namespace Ade7953
             }
             return true;
         } else {
-            uint8_t channelIndex = jsonDocument["index"].as<uint8_t>();
-
             // Full validation - all fields must be present and valid
             if (!jsonDocument["active"].is<bool>()) {
                 LOG_WARNING("active is missing or not bool");
@@ -3799,12 +3844,6 @@ namespace Ade7953
             }
             if (!isValidChannelRoleString(jsonDocument["role"].as<const char*>())) {
                 LOG_WARNING("Invalid role value: %s", jsonDocument["role"].as<const char*>());
-                return false;
-            }
-
-            // Group role consistency validation
-            ChannelRole role = channelRoleFromString(jsonDocument["role"].as<const char*>());
-            if (!_validateGroupRoleConsistency(groupLabel, channelIndex, role)) {
                 return false;
             }
 

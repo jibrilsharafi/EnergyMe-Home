@@ -657,6 +657,9 @@ namespace Ade7953
     bool setChannelDataFromJson(const JsonDocument &jsonDocument, bool partial = false, bool* roleChanged = nullptr);
     // Every element validated against the configuration the whole array leads to, before any is written.
     bool setAllChannelDataFromJson(JsonArrayConst channels, uint32_t *roleChangedMask = nullptr);
+    // Partial objects, each with its `index`, written as one change: every channel that can stand in the
+    // configuration they lead to (ChannelGroups::settle). Returns the channels written, bit = index.
+    uint32_t patchChannelDataFromJson(JsonArrayConst patches);
     void channelDataToJson(const ChannelData &channelData, JsonDocument &jsonDocument);
     void channelDataFromJson(const JsonDocument &jsonDocument, ChannelData &channelData, bool partial = false);
 
