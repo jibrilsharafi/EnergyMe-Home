@@ -964,56 +964,57 @@ static bool _applyMeter(JsonObjectConst delta, JsonObject reported) {
 // channels shadow (writable): per-channel config, object-keyed by index
 // ============================================================================
 
-static void _reportChannels(JsonDocument& doc) {
-    JsonObject rep = doc["state"]["reported"].to<JsonObject>();
+// The channels of `mask` (bit = index) as they are now, object-keyed so the cloud can patch one channel.
+static void _channelsToJson(JsonObject out, uint32_t mask) {
     char key[4]; // up to "16" + null
     for (uint8_t i = 0; i < globalHwProfile->totalChannelCount; i++) {
+        if (!(mask & (1UL << i))) continue;
         SpiRamAllocator allocator;
         JsonDocument ch(&allocator);
         if (!Ade7953::getChannelDataAsJson(ch, i)) continue;
         ch.remove("index"); // index is the object key, not a field
         snprintf(key, sizeof(key), "%u", i);
-        rep[key] = ch; // object-keyed so the cloud can patch one channel
+        out[key] = ch;
     }
 }
 
-static bool _applyChannels(JsonObjectConst delta, JsonObject reported) {
-    uint8_t channelCount = globalHwProfile->totalChannelCount;
+static void _reportChannels(JsonDocument& doc) {
+    _channelsToJson(doc["state"]["reported"].to<JsonObject>(), UINT32_MAX);
+}
 
+static bool _applyChannels(JsonObjectConst delta, JsonObject reported) {
     // The delta goes to the meter as one write, so a group can change role together.
-    SpiRamAllocator patchAlloc;
-    JsonDocument patches(&patchAlloc);
+    SpiRamAllocator allocator;
+    JsonDocument patches(&allocator);
     patches.to<JsonArray>();
+    uint32_t seen = 0;
     for (JsonPairConst kv : delta) {
         uint8_t idx = 0;
-        if (!ShadowLogic::parseChannelIndex(kv.key().c_str(), channelCount, &idx)) {
+        if (!ShadowLogic::parseChannelIndex(kv.key().c_str(), globalHwProfile->totalChannelCount, &idx)) {
             LOG_WARNING("Rejected channel key '%s' (not a valid index)", kv.key().c_str());
+            continue;
+        }
+        if (seen & (1UL << idx)) {
+            LOG_WARNING("Rejected channel key '%s' (channel %u is already in the delta)", kv.key().c_str(), idx);
             continue;
         }
         if (!kv.value().is<JsonObjectConst>()) {
             LOG_WARNING("Rejected channel %u delta (value is not an object)", idx);
             continue;
         }
+        seen |= 1UL << idx;
         JsonObject patch = patches.add<JsonObject>();
         patch.set(kv.value().as<JsonObjectConst>());
         patch["index"] = idx; // the key decides the channel; never let a delta change it
     }
-
-    const uint32_t written = Ade7953::patchChannelDataFromJson(patches.as<JsonArrayConst>());
-
-    // Echo each channel as actually applied (e.g. channel 0 stays active even
-    // if a delta tried to disable it), keyed by index, index field dropped.
-    char key[4];
-    for (uint8_t idx = 0; idx < channelCount; idx++) {
-        if (!(written & (1UL << idx))) continue;
-        SpiRamAllocator afterAlloc;
-        JsonDocument after(&afterAlloc);
-        if (!Ade7953::getChannelDataAsJson(after, idx)) continue;
-        after.remove("index");
-        snprintf(key, sizeof(key), "%u", idx);
-        reported[key] = after;
+    if (patches.overflowed()) {
+        LOG_ERROR("Out of memory for a channels delta, nothing was applied");
+        return false;
     }
 
+    // Echo the channels as actually applied (e.g. channel 0 stays active even if a delta tried to disable it).
+    const uint32_t written = Ade7953::patchChannelDataFromJson(patches.as<JsonArrayConst>());
+    _channelsToJson(reported, written);
     return written != 0;
 }
 
