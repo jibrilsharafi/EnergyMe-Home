@@ -32,6 +32,7 @@
 // SPI
 #define ADE7953_SPI_FREQUENCY 2000000 // The maximum SPI frequency for the ADE7953 is 2MHz
 #define ADE7953_SPI_MUTEX_TIMEOUT_MS 100
+#define CHANNEL_PATCH_MUTEX_TIMEOUT_MS (10 * 1000) // A patch from the shadow is not sent again, so it waits for a whole local bulk write to end
 #define ADE7953_SPI_OPERATION_MUTEX_TIMEOUT_MS 200 // Longer than normal SPI since this accounts also for validation
 
 // Tasks
@@ -657,8 +658,11 @@ namespace Ade7953
     bool setChannelDataFromJson(const JsonDocument &jsonDocument, bool partial = false, bool* roleChanged = nullptr);
     // Every element validated against the configuration the whole array leads to, before any is written.
     bool setAllChannelDataFromJson(JsonArrayConst channels, uint32_t *roleChangedMask = nullptr);
+    // Partial objects, one per channel with its `index`, written as one change: every channel that can stand
+    // in the configuration they lead to (ChannelGroups::settle). Returns the channels written, bit = index.
+    uint32_t patchChannelDataFromJson(JsonArrayConst patches);
     void channelDataToJson(const ChannelData &channelData, JsonDocument &jsonDocument);
-    void channelDataFromJson(const JsonDocument &jsonDocument, ChannelData &channelData, bool partial = false);
+    void channelDataFromJson(JsonVariantConst jsonDocument, ChannelData &channelData, bool partial = false);
 
     // Channel data cache helpers
     uint32_t computeAllChannelDataHash(); // Compute CRC32 hash of all channel data for ETag caching

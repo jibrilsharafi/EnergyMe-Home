@@ -964,79 +964,58 @@ static bool _applyMeter(JsonObjectConst delta, JsonObject reported) {
 // channels shadow (writable): per-channel config, object-keyed by index
 // ============================================================================
 
-// Overlay src onto dst, recursing into nested objects (e.g. ctSpecification) so
-// a delta touching one subfield does not drop the channel's other CT params.
-static void _deepMerge(JsonObject dst, JsonObjectConst src) {
-    for (JsonPairConst kv : src) {
-        if (kv.value().is<JsonObjectConst>()) {
-            JsonObject child = dst[kv.key()].is<JsonObject>() ? dst[kv.key()].as<JsonObject>()
-                                                              : dst[kv.key()].to<JsonObject>();
-            _deepMerge(child, kv.value().as<JsonObjectConst>());
-        } else {
-            dst[kv.key()] = kv.value();
-        }
-    }
-}
-
-static void _reportChannels(JsonDocument& doc) {
-    JsonObject rep = doc["state"]["reported"].to<JsonObject>();
+// The channels of `mask` (bit = index) as they are now, object-keyed so the cloud can patch one channel.
+static void _channelsToJson(JsonObject out, uint32_t mask) {
     char key[4]; // up to "16" + null
     for (uint8_t i = 0; i < globalHwProfile->totalChannelCount; i++) {
+        if (!(mask & (1UL << i))) continue;
         SpiRamAllocator allocator;
         JsonDocument ch(&allocator);
         if (!Ade7953::getChannelDataAsJson(ch, i)) continue;
         ch.remove("index"); // index is the object key, not a field
         snprintf(key, sizeof(key), "%u", i);
-        rep[key] = ch; // object-keyed so the cloud can patch one channel
+        out[key] = ch;
     }
 }
 
-static bool _applyChannels(JsonObjectConst delta, JsonObject reported) {
-    bool applied = false;
-    uint8_t channelCount = globalHwProfile->totalChannelCount;
+static void _reportChannels(JsonDocument& doc) {
+    _channelsToJson(doc["state"]["reported"].to<JsonObject>(), UINT32_MAX);
+}
 
+static bool _applyChannels(JsonObjectConst delta, JsonObject reported) {
+    // The delta goes to the meter as one write, so a group can change role together.
+    SpiRamAllocator allocator;
+    JsonDocument patches(&allocator);
+    patches.to<JsonArray>();
+    uint32_t seen = 0;
     for (JsonPairConst kv : delta) {
         uint8_t idx = 0;
-        if (!ShadowLogic::parseChannelIndex(kv.key().c_str(), channelCount, &idx)) {
+        if (!ShadowLogic::parseChannelIndex(kv.key().c_str(), globalHwProfile->totalChannelCount, &idx)) {
             LOG_WARNING("Rejected channel key '%s' (not a valid index)", kv.key().c_str());
+            continue;
+        }
+        if (seen & (1UL << idx)) {
+            LOG_WARNING("Rejected channel key '%s' (channel %u is already in the delta)", kv.key().c_str(), idx);
             continue;
         }
         if (!kv.value().is<JsonObjectConst>()) {
             LOG_WARNING("Rejected channel %u delta (value is not an object)", idx);
             continue;
         }
-
-        // Start from the current channel, overlay the changed subfields, apply.
-        SpiRamAllocator mergeAlloc;
-        JsonDocument merged(&mergeAlloc);
-        if (!Ade7953::getChannelDataAsJson(merged, idx)) {
-            LOG_WARNING("Failed to read channel %u for merge", idx);
-            continue;
-        }
-        JsonObject mergedObj = merged.as<JsonObject>();
-        _deepMerge(mergedObj, kv.value().as<JsonObjectConst>());
-        merged["index"] = idx; // setChannelDataFromJson keys off this; never let a delta change it
-
-        bool roleChanged = false;
-        if (!Ade7953::setChannelDataFromJson(merged, /*partial=*/true, &roleChanged)) {
-            LOG_WARNING("Channel %u apply rejected by ADE7953", idx);
-            continue;
-        }
-
-        // Echo the channel as actually applied (e.g. channel 0 stays active even
-        // if a delta tried to disable it), keyed by index, index field dropped.
-        SpiRamAllocator afterAlloc;
-        JsonDocument after(&afterAlloc);
-        if (Ade7953::getChannelDataAsJson(after, idx)) {
-            after.remove("index");
-            char key[4];
-            snprintf(key, sizeof(key), "%u", idx);
-            reported[key] = after;
-        }
-        applied = true;
+        seen |= 1UL << idx;
+        JsonObject patch = patches.add<JsonObject>();
+        patch.set(kv.value().as<JsonObjectConst>());
+        patch["index"] = idx; // the key decides the channel; never let a delta change it
+    }
+    if (patches.overflowed()) {
+        LOG_ERROR("Out of memory for a channels delta, nothing was applied");
+        return false;
     }
 
-    return applied;
+    // Echo the channels as actually applied (e.g. channel 0 stays active even if a delta tried to disable it).
+    const uint32_t written = Ade7953::patchChannelDataFromJson(patches.as<JsonArrayConst>());
+    _channelsToJson(reported, written);
+    return written != 0;
 }
 
 } // namespace Shadow
