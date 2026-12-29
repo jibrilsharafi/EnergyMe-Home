@@ -38,7 +38,7 @@ Table healthy() {
 
 // step() is what led.cpp calls, so the tests exercise the real composition rather
 // than a re-implementation of it.
-Rgb renderAt(Table &table, uint64_t nowMs, uint8_t brightness = FULL) {
+Duty renderAt(Table &table, uint64_t nowMs, uint8_t brightness = FULL) {
     return step(table, nowMs, brightness).output;
 }
 
@@ -48,7 +48,20 @@ void assertColor(Rgb expected, Rgb actual) {
     TEST_ASSERT_EQUAL_UINT8(expected.blue, actual.blue);
 }
 
-bool isLit(Rgb c) { return c != Colors::OFF; }
+void assertDuty(Duty expected, Duty actual) {
+    TEST_ASSERT_EQUAL_UINT16(expected.red, actual.red);
+    TEST_ASSERT_EQUAL_UINT16(expected.green, actual.green);
+    TEST_ASSERT_EQUAL_UINT16(expected.blue, actual.blue);
+}
+
+// A rendered output against a palette colour at full brightness.
+void assertColor(Rgb expected, Duty actual) {
+    TEST_ASSERT_EQUAL_UINT16(expected.red * DUTY_MAX / UINT8_MAX, actual.red);
+    TEST_ASSERT_EQUAL_UINT16(expected.green * DUTY_MAX / UINT8_MAX, actual.green);
+    TEST_ASSERT_EQUAL_UINT16(expected.blue * DUTY_MAX / UINT8_MAX, actual.blue);
+}
+
+bool isLit(Duty d) { return !d.isDark(); }
 
 }  // namespace
 
@@ -351,14 +364,14 @@ void test_pulse_is_a_triangle_between_dark_and_full(void) {
     assertColor(RED, render(Pattern::PULSE, RED, 1000, FULL));
     assertColor(DARK, render(Pattern::PULSE, RED, 2000, FULL));
 
-    TEST_ASSERT_EQUAL_UINT8(127, render(Pattern::PULSE, RED, 500, FULL).red);
-    TEST_ASSERT_EQUAL_UINT8(127, render(Pattern::PULSE, RED, 1500, FULL).red);
+    TEST_ASSERT_EQUAL_UINT16(DUTY_MAX / 2, render(Pattern::PULSE, RED, 500, FULL).red);
+    TEST_ASSERT_EQUAL_UINT16(DUTY_MAX / 2, render(Pattern::PULSE, RED, 1500, FULL).red);
 
     // Monotonic on the way up, so the fade cannot stutter.
-    uint8_t previous = 0;
+    uint16_t previous = 0;
     for (uint64_t t = TICK_MS; t <= 1000; t += TICK_MS) {
-        const uint8_t current = render(Pattern::PULSE, RED, t, FULL).red;
-        TEST_ASSERT_GREATER_THAN_UINT8(previous, current);
+        const uint16_t current = render(Pattern::PULSE, RED, t, FULL).red;
+        TEST_ASSERT_GREATER_THAN_UINT16(previous, current);
         previous = current;
     }
 }
@@ -366,21 +379,21 @@ void test_pulse_is_a_triangle_between_dark_and_full(void) {
 // --- Brightness -------------------------------------------------------------------
 
 void test_brightness_scales_output(void) {
-    assertColor(Rgb{127, 0, 0}, render(Pattern::SOLID, RED, 0, 50));
-    assertColor(Rgb{255, 0, 0}, render(Pattern::SOLID, RED, 0, 100));
+    TEST_ASSERT_EQUAL_UINT16(DUTY_MAX / 2, render(Pattern::SOLID, RED, 0, 50).red);
+    TEST_ASSERT_EQUAL_UINT16(DUTY_MAX, render(Pattern::SOLID, RED, 0, 100).red);
     assertColor(DARK, render(Pattern::SOLID, RED, 0, 0));
 }
 
 void test_brightness_above_max_is_clamped(void) {
-    assertColor(Rgb{255, 0, 0}, render(Pattern::SOLID, RED, 0, 200));
+    TEST_ASSERT_EQUAL_UINT16(DUTY_MAX, render(Pattern::SOLID, RED, 0, 200).red);
 }
 
 // PULSE used to run its colour through the brightness multiply once in the pattern
 // step and again in the pin write, so at 75% it peaked at 0.75^2 = 56%.
 void test_pulse_peak_equals_solid_at_the_same_brightness(void) {
     for (uint8_t brightness = 0; brightness <= 100; brightness += 5) {
-        assertColor(render(Pattern::SOLID, MAGENTA, 0, brightness),
-                    render(Pattern::PULSE, MAGENTA, 1000, brightness));
+        assertDuty(render(Pattern::SOLID, MAGENTA, 0, brightness),
+                   render(Pattern::PULSE, MAGENTA, 1000, brightness));
     }
 }
 
@@ -550,9 +563,21 @@ void test_button_press_release_reveals_underlying_status(void) {
 // --- Breathe ----------------------------------------------------------------------
 
 void test_breathe_fades_between_full_and_its_floor(void) {
-    assertColor(render(Pattern::SOLID, GREEN, 0, 50), render(Pattern::BREATHE, GREEN, 0, 50));
-    assertColor(render(Pattern::SOLID, GREEN, 0, 30), render(Pattern::BREATHE, GREEN, BREATHE_HALF_MS, 50));
-    assertColor(render(Pattern::SOLID, GREEN, 0, 50), render(Pattern::BREATHE, GREEN, 2 * BREATHE_HALF_MS, 50));
+    assertDuty(render(Pattern::SOLID, GREEN, 0, 50), render(Pattern::BREATHE, GREEN, 0, 50));
+    assertDuty(render(Pattern::SOLID, GREEN, 0, 30), render(Pattern::BREATHE, GREEN, BREATHE_HALF_MS, 50));
+    assertDuty(render(Pattern::SOLID, GREEN, 0, 50), render(Pattern::BREATHE, GREEN, 2 * BREATHE_HALF_MS, 50));
+}
+
+void test_breathe_stays_smooth_when_dimmed(void) {
+    uint8_t levels = 1;
+    uint16_t previous = render(Pattern::BREATHE, GREEN, 0, 2).green;
+    for (uint64_t t = TICK_MS; t <= BREATHE_HALF_MS; t += TICK_MS) {
+        const uint16_t current = render(Pattern::BREATHE, GREEN, t, 2).green;
+        TEST_ASSERT_LESS_OR_EQUAL_UINT16(1, previous - current);
+        if (current != previous) { levels++; }
+        previous = current;
+    }
+    TEST_ASSERT_GREATER_THAN_UINT8(30, levels);
 }
 
 void test_breathe_is_never_dark_unless_brightness_is_zero(void) {
@@ -590,7 +615,7 @@ void test_disco_is_reproducible_for_the_same_seed(void) {
     set(a, Layer::USER, Pattern::DISCO, DARK, 0, DISCO_RUN_MS, 42);
     set(b, Layer::USER, Pattern::DISCO, DARK, 5000, DISCO_RUN_MS, 42);
     for (uint64_t t = 0; t < DISCO_RUN_MS; t += TICK_MS) {
-        assertColor(renderAt(a, t), renderAt(b, 5000 + t));
+        assertDuty(renderAt(a, t), renderAt(b, 5000 + t));
     }
 }
 
@@ -658,7 +683,7 @@ void test_disco_brightness_is_applied_once(void) {
 
     for (uint64_t t = 0; t < DISCO_RUN_MS; t += 4 * DISCO_STEP_MS) {
         const Frame frame = step(table, t, 50);
-        assertColor(render(Pattern::SOLID, frame.active.color, t, 50), frame.output);
+        assertDuty(render(Pattern::SOLID, frame.active.color, t, 50), frame.output);
     }
 }
 
@@ -741,6 +766,7 @@ int main(int, char **) {
     RUN_TEST(test_button_press_release_reveals_underlying_status);
 
     RUN_TEST(test_breathe_fades_between_full_and_its_floor);
+    RUN_TEST(test_breathe_stays_smooth_when_dimmed);
     RUN_TEST(test_breathe_is_never_dark_unless_brightness_is_zero);
 
     RUN_TEST(test_disco_is_reproducible_for_the_same_seed);

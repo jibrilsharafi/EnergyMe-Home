@@ -31,9 +31,9 @@ uint64_t _elapsed(const Slot &slot, uint64_t nowMs) {
 // own dimming (only PULSE and BREATHE use anything but full), folded into the same multiply so
 // that brightness cannot be applied twice - which is what made PULSE peak at
 // brightness squared before this module existed.
-uint8_t _scale(uint8_t value, uint8_t brightnessPercent, uint32_t factorPermille) {
-    const uint32_t scaled = (uint32_t)value * (uint32_t)brightnessPercent * factorPermille;
-    const uint8_t result = (uint8_t)(scaled / (MAX_BRIGHTNESS_PERCENT * FULL_PERMILLE));
+uint16_t _scale(uint8_t value, uint8_t brightnessPercent, uint32_t factorPermille) {
+    const uint64_t scaled = (uint64_t)value * brightnessPercent * factorPermille * DUTY_MAX;
+    const uint16_t result = (uint16_t)(scaled / (UINT8_MAX * MAX_BRIGHTNESS_PERCENT * FULL_PERMILLE));
 
     // Truncation must not silence a channel that should be lit. At a low brightness
     // floor a dim channel divides to 0, which would render an indication completely
@@ -42,8 +42,8 @@ uint8_t _scale(uint8_t value, uint8_t brightnessPercent, uint32_t factorPermille
     return result;
 }
 
-Rgb _scaleColor(Rgb color, uint8_t brightnessPercent, uint32_t factorPermille) {
-    Rgb out;
+Duty _scaleColor(Rgb color, uint8_t brightnessPercent, uint32_t factorPermille) {
+    Duty out;
     out.red = _scale(color.red, brightnessPercent, factorPermille);
     out.green = _scale(color.green, brightnessPercent, factorPermille);
     out.blue = _scale(color.blue, brightnessPercent, factorPermille);
@@ -198,9 +198,9 @@ bool isOn(Pattern pattern, uint64_t elapsedMs) {
     return false;
 }
 
-Rgb render(Pattern pattern, Rgb color, uint64_t elapsedMs, uint8_t brightnessPercent) {
+Duty render(Pattern pattern, Rgb color, uint64_t elapsedMs, uint8_t brightnessPercent) {
     if (brightnessPercent > MAX_BRIGHTNESS_PERCENT) { brightnessPercent = MAX_BRIGHTNESS_PERCENT; }
-    if (!isOn(pattern, elapsedMs)) { return Rgb{}; }
+    if (!isOn(pattern, elapsedMs)) { return Duty{}; }
 
     return _scaleColor(color, brightnessPercent, _factorPermille(pattern, elapsedMs));
 }
