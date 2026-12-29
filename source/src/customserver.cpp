@@ -159,7 +159,7 @@ namespace CustomServer
     static bool _fetchGitHubReleaseInfo(JsonDocument &doc);
     static void _serveFirmwareStatusEndpoint();
     static void _handleOtaUploadComplete(AsyncWebServerRequest *request);
-    static void _completeOtaUpload();
+    static void _restartIntoNewFirmware();
     static void _handleOtaUploadData(AsyncWebServerRequest *request, const String& filename, 
                                    size_t index, uint8_t *data, size_t len, bool final);
     
@@ -1644,12 +1644,12 @@ namespace CustomServer
             doc["md5"] = Update.md5String();
             _sendJsonResponse(request, doc);
             
-            _completeOtaUpload();
+            _restartIntoNewFirmware();
         }
     }
 
     // The new image is in place and will be the next to boot
-    static void _completeOtaUpload()
+    static void _restartIntoNewFirmware()
     {
         LOG_INFO("OTA update completed successfully");
         LOG_DEBUG("New firmware MD5: %s", Update.md5String().c_str());
@@ -1680,11 +1680,6 @@ namespace CustomServer
     // the later chunks are ignored because the request never became the owner of an upload.
     static bool _rejectUploadIfNotPermitted(AsyncWebServerRequest *request)
     {
-        // Throttle before authenticating. This runs during body parsing, ahead of the lockout
-        // middleware, so without this an attacker could move password guessing to the upload
-        // routes and never be slowed: every attempt would run a full digest check here, and a
-        // correct guess would reach Update.begin() before the middleware's 429 could mask it.
-        // For the same reason a failure is counted here, not left to the middleware.
         uint32_t address = AuthLockoutMiddleware::sourceAddress(request);
         if (address == 0)
         {
@@ -1692,6 +1687,11 @@ namespace CustomServer
             return true;
         }
 
+        // Throttle before authenticating. This runs during body parsing, ahead of the lockout
+        // middleware, so without this an attacker could move password guessing to the upload
+        // routes and never be slowed: every attempt would run a full digest check here, and a
+        // correct guess would reach Update.begin() before the middleware's 429 could mask it.
+        // For the same reason a failure is counted here, not left to the middleware.
         uint32_t retryAfterSeconds = 0;
         if (authLockout.isSourceLocked(address, retryAfterSeconds))
         {
@@ -1727,15 +1727,16 @@ namespace CustomServer
         return false;
     }
 
-    // The owner's connection closed. The completion handler lets go before that, unless the
-    // connection was lost with the image already in place: the lockout then refuses the request.
+    // The owner's connection closed before the completion handler let go: either the transfer died
+    // half way, or the image was already in place and AuthLockoutMiddleware, left without a client
+    // address, stopped the request before that handler.
     static void _releaseOtaOwner(AsyncWebServerRequest *request)
     {
         if (request != _otaOwner) return;
         _otaOwner = nullptr;
         if (_otaFinalized) {
             _stopOtaTimeoutTask();
-            _completeOtaUpload();
+            _restartIntoNewFirmware();
             return;
         }
         LOG_WARNING("Firmware upload connection closed before completion - aborting the update");
@@ -4970,19 +4971,18 @@ namespace CustomServer
             [](AsyncWebServerRequest *request, const String& filename,
                size_t index, uint8_t *data, size_t len, bool final) {
 
-                static const char *tempPath = "/restore/nvs_restore_upload.json";
+                const char *tempPath = "/restore/nvs_restore_upload.json";
 
                 if (!index) {
                     // Before any file is opened. See _rejectUploadIfNotPermitted().
                     if (_rejectUploadIfNotPermitted(request)) return;
-
-                    LOG_INFO("Starting configuration restore upload");
 
                     if (!LittleFS.exists("/restore")) {
                         LittleFS.mkdir("/restore");
                     }
 
                     if (!_beginFileUpload(request, tempPath)) return;
+                    LOG_INFO("Starting configuration restore upload");
                 }
 
                 if (!_writeFileUpload(request, data, len)) return;
@@ -5144,19 +5144,18 @@ namespace CustomServer
             [](AsyncWebServerRequest *request, const String& filename,
                size_t index, uint8_t *data, size_t len, bool final) {
 
-                static const char *tempPath = "/restore/filesystem_restore.tar";
+                const char *tempPath = "/restore/filesystem_restore.tar";
 
                 if (!index) {
                     // Before any file is opened. See _rejectUploadIfNotPermitted().
                     if (_rejectUploadIfNotPermitted(request)) return;
-
-                    LOG_INFO("Starting filesystem restore upload: %s", filename.c_str());
 
                     if (!LittleFS.exists("/restore")) {
                         LittleFS.mkdir("/restore");
                     }
 
                     if (!_beginFileUpload(request, tempPath)) return;
+                    LOG_INFO("Starting filesystem restore upload: %s", filename.c_str());
                 }
 
                 if (!_writeFileUpload(request, data, len)) return;

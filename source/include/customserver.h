@@ -194,7 +194,7 @@ class AuthLockoutMiddleware : public AsyncMiddleware {
 public:
     void run(AsyncWebServerRequest *request, ArMiddlewareNext next) override {
         uint32_t address = sourceAddress(request);
-        if (address == 0) return;
+        if (address == 0) return;  // connection gone, see sourceAddress()
         uint64_t nowMs = _clock ? _clock() : 0;
 
         uint32_t retryAfterSeconds = 0;
