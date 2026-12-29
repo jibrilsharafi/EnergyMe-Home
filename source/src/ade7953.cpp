@@ -11,6 +11,7 @@
 #include "hardware_logic.h"
 #include "mqtt.h"
 #include "shadow_logic.h"
+#include "voltage_events.h"
 
 namespace Ade7953
 {
@@ -117,6 +118,10 @@ namespace Ade7953
     // ZXTO suppression window (see _handleZxtoInterrupt). 0 = never triggered.
     static uint64_t _zxtoLastTriggerMs = 0;
 
+    // Voltage dips and swells. Meter task only
+    static VoltageEvents::State _voltageEvents;
+    static VoltageEvents::LogBudget _voltageEventLogs;
+
     // Operational flags
     static bool _hasConfigurationChanged = false; // Flag to track if configuration has changed (needed since we will get an interrupt for CRC change)
     static bool _hasToSkipReading = true; // Flag to skip the first reading on Channel B after a mux switch so the contaminated (transition-spanning) window is discarded
@@ -201,6 +206,10 @@ namespace Ade7953
     static void _handleCrcChangeInterrupt();
     static void _handleResetInterrupt();
     static void _handleZxtoInterrupt();
+    static void _handleVoltageThresholdInterrupt(VoltageEvents::Kind kind);
+    static void _trackVoltageEvent();
+    static void _reportVoltageEvent(const VoltageEvents::Event& event);
+    static void _updateVoltageReference();
 
     // Task management
     static void _startMeterReadingTask();
@@ -292,6 +301,7 @@ namespace Ade7953
     @return The actual instantaneous voltage in LSB.
     */
     static int32_t _readVoltageInstantaneous();
+    static int32_t _readAndResetVoltagePeak();
     /*
     Reads the current in RMS.
 
@@ -2127,13 +2137,16 @@ namespace Ade7953
         // Static timeout (see ADE7953_ZXTOUT_VALUE rationale) - no per-boot computation needed.
         writeRegister(ZXTOUT_16, BIT_16, ADE7953_ZXTOUT_VALUE);
 
+        // SAGLVL and OVLVL keep the reset values, which disable them, until _updateVoltageReference
+        writeRegister(SAGCYC_8, BIT_8, ADE7953_SAGCYC_VALUE);
+
         writeRegister(IRQENA_32, BIT_32, DEFAULT_IRQENA_REGISTER);
 
         // Clear any existing interrupt status
         readRegister(RSTIRQSTATA_32, BIT_32, false);
         readRegister(RSTIRQSTATB_32, BIT_32, false);
 
-        LOG_DEBUG("ADE7953 interrupts enabled: ZXV, ZXTO (ZXTOUT=%u, ~%ums), CYCEND, RESET, CRC", ADE7953_ZXTOUT_VALUE, ADE7953_ZXTOUT_TARGET_MS);
+        LOG_DEBUG("ADE7953 interrupts enabled: ZXV, ZXTO (ZXTOUT=%u, ~%ums), OV, CYCEND, SAG, RESET, CRC", ADE7953_ZXTOUT_VALUE, ADE7953_ZXTOUT_TARGET_MS);
     }
 
     void _handleInterrupt(uint64_t linecycUnix)
@@ -2150,6 +2163,7 @@ namespace Ade7953
         if (statusA & (1 << IRQSTATA_ZXV_BIT)) {
             statistics.ade7953ZxInterrupts++;
             _handleZxvInterrupt();
+            _trackVoltageEvent();
         }
 
         // ZXTO next: grid-loss precursor (no zero crossings within the configured
@@ -2157,7 +2171,12 @@ namespace Ade7953
         if (statusA & (1 << IRQSTATA_ZXTO_BIT)) {
             statistics.ade7953ZxtoInterrupts++;
             _handleZxtoInterrupt();
+            VoltageEvents::Event event;
+            if (VoltageEvents::onSupplyLost(_voltageEvents, event)) _reportVoltageEvent(event);
         }
+
+        if (statusA & (1 << IRQSTATA_SAG_BIT)) _handleVoltageThresholdInterrupt(VoltageEvents::Kind::DIP);
+        if (statusA & (1 << IRQSTATA_OV_BIT)) _handleVoltageThresholdInterrupt(VoltageEvents::Kind::SWELL);
 
         if (statusA & (1 << IRQSTATA_CYCEND_BIT)) {
             _handleCycendInterrupt(linecycUnix);
@@ -2175,7 +2194,8 @@ namespace Ade7953
         // physical IRQ pin, not the status bit. Restrict the check to enabled bits.
         constexpr int32_t handledIrqMask =
             (1 << IRQSTATA_ZXV_BIT) | (1 << IRQSTATA_ZXTO_BIT) |
-            (1 << IRQSTATA_CYCEND_BIT) | (1 << IRQSTATA_RESET_BIT) | (1 << IRQSTATA_CRC_BIT);
+            (1 << IRQSTATA_OV_BIT) | (1 << IRQSTATA_CYCEND_BIT) | (1 << IRQSTATA_SAG_BIT) |
+            (1 << IRQSTATA_RESET_BIT) | (1 << IRQSTATA_CRC_BIT);
         int32_t enabledStatus = statusA & DEFAULT_IRQENA_REGISTER;
         if (MeterLogic::hasUnhandledIrqBits(enabledStatus, handledIrqMask)) {
             statistics.ade7953UnhandledInterrupts++;
@@ -2310,7 +2330,7 @@ namespace Ade7953
         }
         
         // Always process channel 0 as it is on a separate ADE7953 channel
-        _processChannelReading(0, linecycUnix);
+        if (_processChannelReading(0, linecycUnix)) _updateVoltageReference();
 
         // Taken last, so a CYCEND that came meanwhile always finds a recent switch
         if (isMuxSwitched) _muxSwitchMillis = millis64();
@@ -2454,6 +2474,53 @@ namespace Ade7953
 
         LOG_ERROR("Blackout detected: grid power lost (count=%llu, last known voltage=%.1fV)",
                   statistics.ade7953ZxtoInterrupts, _v1Voltage);
+    }
+
+    void _handleVoltageThresholdInterrupt(VoltageEvents::Kind kind) {
+        if (_voltageEvents.isOpen) return; // OV comes again on every peak
+        _readAndResetVoltagePeak();
+        const uint64_t nowMs = millis64();
+        // SAG comes at the end of the half line cycle that was too low
+        const uint64_t startMs = kind == VoltageEvents::Kind::DIP ? nowMs - 500 * ADE7953_SAGCYC_VALUE / _lineFrequency : nowMs;
+        VoltageEvents::onInterrupt(_voltageEvents, kind, startMs, nowMs);
+    }
+
+    void _trackVoltageEvent() {
+        if (!_voltageEvents.isOpen) return;
+        const int32_t peak = _readAndResetVoltagePeak();
+        if (_isFailedRead(peak)) return;
+
+        VoltageEvents::Event event;
+        if (VoltageEvents::onCycle(_voltageEvents, (uint32_t)peak, millis64(), event)) _reportVoltageEvent(event);
+    }
+
+    void _reportVoltageEvent(const VoltageEvents::Event& event) {
+        const uint64_t nowMs = millis64();
+        const bool isDip = event.kind == VoltageEvents::Kind::DIP;
+        if (isDip) statistics.voltageDips++;
+        else statistics.voltageSwells++;
+        if (!VoltageEvents::takeLog(_voltageEventLogs, nowMs)) return;
+
+        const uint64_t startUnixMs = CustomTime::getUnixTimeMilliseconds() - (nowMs - event.startMs);
+        // Not on the alarm topic: the cloud takes any alarm near a disconnection for a loss of supply
+        if (event.voltage > 0.0f) {
+            LOG_INFO("Voltage %s: start %llu, duration %lu ms, about %.0f V (%.0f%% of %u V, from the waveform peak)",
+                     isDip ? "dip" : "swell", startUnixMs, event.durationMs, event.voltage, 100.0f * event.voltage / event.nominal, event.nominal);
+        } else {
+            LOG_INFO("Voltage dip: start %llu, duration %lu ms, too short to measure (under %.0f%% of %u V, from the waveform peak)",
+                     startUnixMs, event.durationMs, 100.0f * VoltageEvents::DIP_RATIO, event.nominal);
+        }
+    }
+
+    void _updateVoltageReference() {
+        const int32_t peak = _voltageEvents.isOpen ? 0 : _readAndResetVoltagePeak(); // While open, the register belongs to the event
+        if (_isFailedRead(peak)) return;
+
+        VoltageEvents::Thresholds thresholds;
+        if (!VoltageEvents::onWindow(_voltageEvents, _v1Voltage, (uint32_t)peak, thresholds)) return;
+        writeRegister(SAGLVL_32, BIT_32, (int32_t)thresholds.dip);
+        writeRegister(OVLVL_32, BIT_32, (int32_t)thresholds.swell);
+        LOG_DEBUG("Voltage dip and swell thresholds set for %u V nominal", _voltageEvents.nominal);
     }
 
     // Tasks
@@ -4998,6 +5065,10 @@ namespace Ade7953
 
     int32_t _readVoltageInstantaneous() {
         return readRegister(V_32, BIT_32, true, false); // Since these instantaneous values need to be quick, we don't verify the reading
+    }
+
+    int32_t _readAndResetVoltagePeak() {
+        return readRegister(RSTVPEAK_32, BIT_32, false);
     }
 
     bool _isFailedRead(int32_t value) {

@@ -1028,7 +1028,7 @@ void printStatistics() {
     updateStatistics();
 
     LOG_DEBUG("--- Statistics ---");
-    LOG_DEBUG("Statistics - ADE7953: %llu total interrupts | %llu handled interrupts | %llu zx interrupts | %llu zxto interrupts | %llu service passes | %llu unhandled | %llu readings | %llu reading failures",
+    LOG_DEBUG("Statistics - ADE7953: %llu total interrupts | %llu handled interrupts | %llu zx interrupts | %llu zxto interrupts | %llu service passes | %llu unhandled | %llu readings | %llu reading failures | %llu voltage dips | %llu voltage swells",
         statistics.ade7953TotalInterrupts,
         statistics.ade7953TotalHandledInterrupts,
         statistics.ade7953ZxInterrupts,
@@ -1036,7 +1036,9 @@ void printStatistics() {
         statistics.ade7953ServicePasses,
         statistics.ade7953UnhandledInterrupts,
         statistics.ade7953ReadingCount,
-        statistics.ade7953ReadingCountFailure
+        statistics.ade7953ReadingCountFailure,
+        statistics.voltageDips,
+        statistics.voltageSwells
     );
 
     LOG_DEBUG("Statistics - MQTT: %llu messages published | %llu errors | %llu connections | %llu connection errors | %llu meter points dropped | %llu grid points dropped",
@@ -1098,6 +1100,8 @@ void statisticsToJson(Statistics& statistics, JsonDocument &jsonDocument) {
     jsonDocument["ade7953"]["unhandledInterrupts"] = statistics.ade7953UnhandledInterrupts;
     jsonDocument["ade7953"]["readingCount"] = statistics.ade7953ReadingCount;
     jsonDocument["ade7953"]["readingCountFailure"] = statistics.ade7953ReadingCountFailure;
+    jsonDocument["ade7953"]["voltageDips"] = statistics.voltageDips;
+    jsonDocument["ade7953"]["voltageSwells"] = statistics.voltageSwells;
 
     // MQTT statistics
     jsonDocument["mqtt"]["messagesPublished"] = statistics.mqttMessagesPublished;
