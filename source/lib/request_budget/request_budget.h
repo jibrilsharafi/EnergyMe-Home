@@ -15,23 +15,12 @@ public:
     // Headers and parameters: each takes about 57 bytes of internal RAM, however short it is.
     static constexpr size_t MAX_ENTRIES = 64;
 
-    // Both return false once the request is over either limit, and keep returning false.
-    bool addBytes(size_t count) { return _add(_bytes, count, MAX_BYTES); }
-    bool addEntry() { return _add(_entries, 1, MAX_ENTRIES); }
-
-    bool exceeded() const { return _exceeded; }
-
-private:
-    bool _add(size_t &used, size_t count, size_t max) {
-        if (_exceeded || count > max - used) {
-            _exceeded = true;
-            return false;
-        }
-        used += count;
-        return true;
+    // Counts bytes about to be stored. False once they, or the entries already stored, are over the limit.
+    bool fits(size_t newBytes, size_t storedEntries) {
+        _bytes += newBytes;
+        return _bytes <= MAX_BYTES && storedEntries <= MAX_ENTRIES;
     }
 
+private:
     size_t _bytes = 0;
-    size_t _entries = 0;
-    bool _exceeded = false;
 };

@@ -17,8 +17,9 @@ LIBRARY = "ESPAsyncWebServer"
 def patch_library(patch: str, src: Path) -> None:
     """Applies a unified diff to src, always starting from the .orig copies kept next to the files."""
     patched = {}
-    for section in patch.split("--- a/")[1:]:
+    for section in re.split(r"^(?:diff .*\n)?--- a/", patch, flags=re.MULTILINE)[1:]:
         name, _, *lines = section.splitlines()
+        name = name.split("\t")[0]  # diff appends a timestamp
         original = src / f"{name}.orig"
         if not original.exists():
             shutil.copyfile(src / name, original)
