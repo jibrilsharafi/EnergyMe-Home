@@ -22,8 +22,10 @@
 #include "collector.h"
 #include "customtime.h"
 #include "customwifi.h"
+#include "globals.h"
 #include "gateway_discovery.h"
 #include "gateway_executor.h"
+#include "gateway_mqtt.h"
 #include "gateway_stream.h"
 #include "secrets.h"
 #include "utils.h"
@@ -67,10 +69,18 @@ namespace Gateway
     // Response building
     // =================
 
-    static void _setStatus(JsonDocument& doc, const char* status, const char* code, const char* description) {
+    __attribute__((noinline)) static void _setStatus(JsonDocument& doc, const char* status, const char* code, const char* description) {
         doc["status"] = status;
         doc["statusReason"]["reasonCode"] = code;
-        if (description) doc["statusReason"]["reasonDescription"] = description;
+        if (description == nullptr) return;
+        // It can quote a path or topic from the command, and AWS refuses the whole response, leaving the command
+        // unanswered, when a reason holds a control or invisible character. ASCII alone is always accepted.
+        char text[256];
+        snprintf(text, sizeof(text), "%s", description);
+        for (char* c = text; *c != '\0'; c++) {
+            if (*c < 0x20 || *c > 0x7E) *c = '?';
+        }
+        doc["statusReason"]["reasonDescription"] = text; // char[] -> ArduinoJson copies
     }
 
     static void _reject(JsonDocument& doc, const char* code, const char* description) { _setStatus(doc, "REJECTED", code, description); }
@@ -642,6 +652,16 @@ namespace Gateway
         _setPayloadOrFail(out, "reply", result.body, result.bodyLength, result.truncated, doc, "Could not encode the reply");
     }
 
+    // At most one of `payload` (text) and `payload_b64`; an absent one stays nullptr.
+    static bool _readPayloadArgs(JsonObjectConst args, JsonDocument& doc, const char** text, const char** b64) {
+        *text = _readString(args, "payload", nullptr);
+        *b64 = _readString(args, "payload_b64", nullptr);
+        bool wrongType = (!args["payload"].isNull() && *text == nullptr) || (!args["payload_b64"].isNull() && *b64 == nullptr);
+        if (!wrongType && (*text == nullptr || *b64 == nullptr)) return true;
+        _reject(doc, "BAD_ARGS", "payload or payload_b64 must be a string, not both");
+        return false;
+    }
+
     static void _runTcp(JsonObjectConst args, JsonDocument& doc, const char* executionId) {
         const char* ip = nullptr;
         uint8_t octets[4];
@@ -663,13 +683,8 @@ namespace Gateway
         rq.callerId = executionId;
         if (!_readMac(args, doc, rq)) return;
 
-        const char* payloadB64 = _readString(args, "payload_b64", nullptr);
-        const char* payloadText = _readString(args, "payload", nullptr);
-        if ((!args["payload_b64"].isNull() && payloadB64 == nullptr) || (!args["payload"].isNull() && payloadText == nullptr) ||
-            (payloadB64 != nullptr && payloadText != nullptr)) {
-            _reject(doc, "BAD_ARGS", "payload or payload_b64 must be a string, not both");
-            return;
-        }
+        const char *payloadText = nullptr, *payloadB64 = nullptr;
+        if (!_readPayloadArgs(args, doc, &payloadText, &payloadB64)) return;
         uint8_t* payload = nullptr;
         size_t payloadLength = 0;
         if (payloadB64 != nullptr && payloadB64[0] != '\0' && !_decodeBase64(payloadB64, &payload, &payloadLength, HTTP_REQUEST_MAX_BYTES)) {
@@ -695,6 +710,81 @@ namespace Gateway
         JsonObject out = _succeed(doc);
         _setBool(out, "truncated", result.truncated);
         _setPayloadOrFail(out, "reply", result.body, result.bodyLength, result.truncated, doc, "Could not encode the reply");
+    }
+
+    __attribute__((noinline)) static void _runMqttPublish(JsonObjectConst args, JsonDocument& doc, const char* executionId) {
+        const char* ip = nullptr;
+        uint8_t octets[4];
+        uint16_t port = 0;
+        uint32_t timeoutMs = 0;
+        int64_t qos = 0;
+        if (!_readTarget(args, doc, &ip, octets) || !_readPort(args, 1883, doc, &port) || !_readTimeout(args, doc, &timeoutMs) ||
+            !_requireInt(args, "qos", 1, doc, &qos)) {
+            return;
+        }
+        if (qos < 0 || qos > 1) {
+            _reject(doc, "BAD_ARGS", "qos must be 0 or 1");
+            return;
+        }
+
+        GatewayExec::Request rq;
+        rq.module = GatewayLogic::Module::MQTT;
+        rq.ip = ip;
+        rq.port = port;
+        rq.timeoutMs = timeoutMs;
+        rq.qos = (uint8_t)qos;
+        rq.callerId = executionId;
+        if (!_readMac(args, doc, rq) || !_readFlag(args, "retain", doc, &rq.retain)) return;
+
+        rq.topic = _readString(args, "topic", nullptr);
+        if (!GatewayLogic::isValidMqttTopic(rq.topic)) {
+            _reject(doc, "BAD_ARGS", "topic must be 1-128 bytes of text without + or #, not starting with $");
+            return;
+        }
+        // Its own id: a broker drops the older client when two share one, which would cut the custom MQTT integration.
+        char clientId[GatewayLogic::MQTT_CLIENT_ID_MAX + 1];
+        snprintf(clientId, sizeof(clientId), "emgw-%s", DEVICE_ID);
+        rq.clientId = _readString(args, "client_id", clientId);
+        if (!GatewayLogic::isValidMqttClientId(rq.clientId)) {
+            _reject(doc, "BAD_ARGS", "client_id must be 1-23 letters, digits, _ or -");
+            return;
+        }
+        rq.username = _readString(args, "username", nullptr);
+        rq.password = _readString(args, "password", nullptr);
+        if ((!args["username"].isNull() && rq.username == nullptr) || (!args["password"].isNull() && (rq.password == nullptr || rq.username == nullptr))) {
+            _reject(doc, "BAD_ARGS", "username and password must be strings, and a password needs a username");
+            return;
+        }
+
+        const char *payloadText = nullptr, *payloadB64 = nullptr;
+        if (!_readPayloadArgs(args, doc, &payloadText, &payloadB64)) return;
+        uint8_t* decoded = nullptr;
+        if (payloadB64 != nullptr && payloadB64[0] != '\0') {
+            if (!_decodeBase64(payloadB64, &decoded, &rq.payloadBytesLength, GatewayLogic::MQTT_PAYLOAD_MAX)) {
+                _reject(doc, "BAD_ARGS", "payload_b64 must be base64 of 0-4096 bytes");
+                return;
+            }
+            rq.payloadBytes = decoded;
+        } else if (payloadText != nullptr) {
+            rq.payloadBytes = (const uint8_t*)payloadText;
+            rq.payloadBytesLength = args["payload"].as<JsonString>().size(); // may hold NUL bytes
+            if (rq.payloadBytesLength > GatewayLogic::MQTT_PAYLOAD_MAX) {
+                _reject(doc, "BAD_ARGS", "payload must be at most 4096 bytes");
+                return;
+            }
+        }
+
+        Secrets::RequestState secretState;
+        GatewayLogic::Resolver chain[] = {Secrets::resolver(&secretState)};
+        rq.resolvers = chain;
+        rq.resolverCount = 1;
+        GatewayExec::Result result;
+        GatewayExec::run(rq, result);
+        free(decoded);
+        if (!_mapStatus(result, doc)) return;
+        JsonObject out = _succeed(doc);
+        _setBool(out, "sent", true);
+        _setBool(out, "acknowledged", rq.qos > 0);
     }
 
     // Parses and validates the Modbus arguments into `values` (writes) or `count`
@@ -1449,6 +1539,7 @@ namespace Gateway
             case Op::DISCOVER: _runDiscover(args, doc, executionId); break;
             case Op::UDP_LISTEN: _runUdpListen(args, doc, executionId); break;
             case Op::MDNS_QUERY: _runMdnsQuery(args, doc, executionId); break;
+            case Op::MQTT_PUBLISH: _runMqttPublish(args, doc, executionId); break;
             case Op::BATCH: _runBatch(args, doc, executionId); break;
             default: _reject(doc, "UNKNOWN_OP", GatewayLogic::opName(op)); break;
         }
@@ -1516,12 +1607,8 @@ namespace Gateway
         JsonObjectConst reason = step["statusReason"];
         if (!reason.isNull()) {
             _setString(result, stepKey("code"), reason["reasonCode"]);
-            // A reason can quote a request path cut by its buffer: one invalid byte would make AWS refuse every step's result.
             const char* description = reason["reasonDescription"] | "";
-            size_t length = 0;
-            if (GatewayLogic::utf8TextLength((const uint8_t*)description, strlen(description), true, &length)) {
-                result[stepKey("reason")]["s"] = JsonString(description, length);
-            }
+            if (description[0] != '\0') _setString(result, stepKey("reason"), description);
         }
         for (JsonPairConst value : step["result"].as<JsonObjectConst>()) {
             size_t size = measureJson(value.value());

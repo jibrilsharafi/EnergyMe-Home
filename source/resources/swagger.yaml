@@ -2691,7 +2691,7 @@ paths:
                   write_grants:
                     type: array
                     maxItems: 8
-                    description: Write grants (openspec gateway-modules). Every LAN target is read-only unless a write grant matches; a non-GET HTTP request, a GET with a body, a tcp payload and every udp send are writes. The target MAC is not part of a grant; one-shot commands carry it as the optional mac argument. At most 3072 bytes as compact JSON. Same list as the system shadow field gateway_write_grants.
+                    description: Write grants (openspec gateway-modules). Every LAN target is read-only unless a write grant matches; a non-GET HTTP request, a GET with a body, a tcp payload, every udp send and every MQTT publish are writes. The target MAC is not part of a grant; one-shot commands carry it as the optional mac argument. At most 3072 bytes as compact JSON. Same list as the system shadow field gateway_write_grants.
                     items:
                       type: object
                       required:
@@ -2709,7 +2709,7 @@ paths:
                           example: 502
                         module:
                           type: string
-                          enum: [http, https, modbus_tcp, tcp, udp]
+                          enum: [http, https, modbus_tcp, tcp, udp, mqtt]
                         kind:
                           type: string
                           enum: [write]
@@ -2719,7 +2719,7 @@ paths:
                           type: array
                           minItems: 1
                           maxItems: 4
-                          description: 'http/https: paths before ? (exact, or prefix ending in *; compared as plain strings), or ["*"]. modbus_tcp: u<unit>/<co|hr><start>:<count>[=<min>..<max>]. tcp/udp: only ["*"]. Strings at most 48 bytes.'
+                          description: 'http/https: paths before ? (exact, or prefix ending in *; compared as plain strings), or ["*"]. modbus_tcp: u<unit>/<co|hr><start>:<count>[=<min>..<max>]. tcp/udp: only ["*"]. mqtt: topics (exact, or prefix ending in *), or ["*"]. Strings at most 48 bytes.'
                           items:
                             type: string
                           example: ["u1/hr100:2=0..400"]
@@ -2766,7 +2766,7 @@ paths:
                 write_grants:
                   type: array
                   maxItems: 8
-                  description: Write grants (openspec gateway-modules). Every LAN target is read-only unless a write grant matches; a non-GET HTTP request, a GET with a body, a tcp payload and every udp send are writes. The target MAC is not part of a grant; one-shot commands carry it as the optional mac argument. At most 3072 bytes as compact JSON. Same list as the system shadow field gateway_write_grants.
+                  description: Write grants (openspec gateway-modules). Every LAN target is read-only unless a write grant matches; a non-GET HTTP request, a GET with a body, a tcp payload, every udp send and every MQTT publish are writes. The target MAC is not part of a grant; one-shot commands carry it as the optional mac argument. At most 3072 bytes as compact JSON. Same list as the system shadow field gateway_write_grants.
                   items:
                     type: object
                     required:
@@ -2784,7 +2784,7 @@ paths:
                         example: 502
                       module:
                         type: string
-                        enum: [http, https, modbus_tcp, tcp, udp]
+                        enum: [http, https, modbus_tcp, tcp, udp, mqtt]
                       kind:
                         type: string
                         enum: [write]
@@ -2794,7 +2794,7 @@ paths:
                         type: array
                         minItems: 1
                         maxItems: 4
-                        description: 'http/https: paths before ? (exact, or prefix ending in *; compared as plain strings), or ["*"]. modbus_tcp: u<unit>/<co|hr><start>:<count>[=<min>..<max>]. tcp/udp: only ["*"]. Strings at most 48 bytes.'
+                        description: 'http/https: paths before ? (exact, or prefix ending in *; compared as plain strings), or ["*"]. modbus_tcp: u<unit>/<co|hr><start>:<count>[=<min>..<max>]. tcp/udp: only ["*"]. mqtt: topics (exact, or prefix ending in *), or ["*"]. Strings at most 48 bytes.'
                         items:
                           type: string
                         example: ["u1/hr100:2=0..400"]

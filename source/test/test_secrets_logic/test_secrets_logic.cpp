@@ -512,6 +512,15 @@ void test_decide_target_mismatch(void) {
     TEST_ASSERT_EQUAL_INT(-1, d.slot);
 }
 
+void test_decide_mqtt_broker(void) {
+    Cache c = cacheWithXweb();
+    Decision d = decide(ctx(Module::MQTT, IP_XWEB, 80, true), "xweb_admin", c.slots, c.used, SLOT_COUNT, 0);
+    TEST_ASSERT_NULL(d.reasonCode);
+    TEST_ASSERT_TRUE(d.slot >= 0);
+    d = decide(ctx(Module::MQTT, IP_XWEB, 1883, true), "xweb_admin", c.slots, c.used, SLOT_COUNT, 0);
+    TEST_ASSERT_EQUAL_STRING("SECRET_TARGET_MISMATCH", d.reasonCode);
+}
+
 void test_decide_routed_without_mac(void) {
     Cache c{};
     const uint8_t routed[4] = {10, 20, 0, 5};
@@ -896,6 +905,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_decide_module_not_allowed);
     RUN_TEST(test_decide_not_found);
     RUN_TEST(test_decide_target_mismatch);
+    RUN_TEST(test_decide_mqtt_broker);
     RUN_TEST(test_decide_routed_without_mac);
 
     RUN_TEST(test_expand_form_login_url);

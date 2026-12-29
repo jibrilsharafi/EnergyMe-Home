@@ -17,6 +17,7 @@
 #include "constants.h"
 #include "gateway.h"
 #include "gateway_modules.h"
+#include "gateway_mqtt.h"
 #include "gateway_stream.h"
 #include "tunnel.h"
 
@@ -242,6 +243,13 @@ namespace GatewayExec
                     return false;
                 }
                 return true;
+            case Module::MQTT:
+                if (!isValidMqttTopic(rq.topic) || !isValidMqttClientId(rq.clientId) || rq.qos > 1 || rq.payloadBytesLength > MQTT_PAYLOAD_MAX ||
+                    (rq.payloadBytesLength > 0 && rq.payloadBytes == nullptr) || (rq.password != nullptr && rq.username == nullptr)) {
+                    setOutcome(result, Status::REJECTED, "BAD_ARGS", "Invalid topic, client_id, qos, payload or credentials");
+                    return false;
+                }
+                return true;
         }
         setOutcome(result, Status::REJECTED, "BAD_ARGS", "Unknown module");
         return false;
@@ -253,10 +261,11 @@ namespace GatewayExec
     // PSRAM buffers of one request, zeroized and freed together.
     struct Buffers {
         uint8_t* scratch = nullptr; // resolver values and encodings
-        uint8_t* path = nullptr;    // expanded path, NUL-terminated
-        uint8_t* field = nullptr;   // one expanded header value or the body/payload
+        uint8_t* path = nullptr;    // expanded path or mqtt username, NUL-terminated
+        uint8_t* field = nullptr;   // one expanded header value, the body/payload or the mqtt password
         uint8_t* wire = nullptr;    // the bytes to send
         size_t wireLength = 0;
+        size_t connectLength = 0;   // mqtt
         size_t bodyLength = 0;      // http: expanded or decoded body
 
         static constexpr size_t SCRATCH = 2 * GATEWAY_REQUEST_MAX;
@@ -271,6 +280,9 @@ namespace GatewayExec
             wire = (uint8_t*)ps_calloc(1, WIRE);
             return scratch && path && field && wire;
         }
+        static_assert(MQTT_CONNECT_MAX + MQTT_PUBLISH_MAX <= WIRE, "both MQTT packets must fit the wire buffer");
+        static_assert(MQTT_CREDENTIAL_MAX < PATH && MQTT_CREDENTIAL_MAX < FIELD, "MQTT credentials must fit their buffers");
+
         ~Buffers() {
             uint8_t* all[] = {scratch, path, field, wire};
             const size_t sizes[] = {SCRATCH, PATH, FIELD, WIRE};
@@ -365,6 +377,27 @@ namespace GatewayExec
         return true;
     }
 
+    static bool _prepareMqtt(const Request& rq, const ResolveContext& context, Buffers& b, ExpandResult* expansion, Result& result) {
+        size_t usernameLength = 0, passwordLength = 0;
+        if (rq.username != nullptr) {
+            if (!_expand(rq, context, rq.username, b.path, MQTT_CREDENTIAL_MAX, b.scratch, expansion, &usernameLength, result)) return false;
+            b.path[usernameLength] = '\0';
+        }
+        if (rq.password != nullptr && !_expand(rq, context, rq.password, b.field, MQTT_CREDENTIAL_MAX, b.scratch, expansion, &passwordLength, result)) return false;
+
+        uint16_t keepAliveS = (uint16_t)(2 * TIMEOUT_MAX_MS / 1000); // outlives the request, then the broker drops a lost session
+        b.connectLength = buildMqttConnect(rq.clientId, rq.username != nullptr ? (const char*)b.path : nullptr, rq.password != nullptr ? b.field : nullptr,
+                                           passwordLength, keepAliveS, b.wire, Buffers::WIRE);
+        size_t publishLength = buildMqttPublish(rq.topic, rq.payloadBytes, rq.payloadBytesLength, rq.qos, rq.retain, b.wire + b.connectLength,
+                                                Buffers::WIRE - b.connectLength);
+        if (b.connectLength == 0 || publishLength == 0) {
+            setOutcome(result, Status::REJECTED, "BAD_ARGS", "Could not build the MQTT packets");
+            return false;
+        }
+        b.wireLength = b.connectLength + publishLength;
+        return true;
+    }
+
     // Executor
     // ========
 
@@ -398,7 +431,13 @@ namespace GatewayExec
             formatHttpAddress(rq.method, rq.path, result.address, sizeof(result.address));
         } else if (rq.module == Module::MODBUS_TCP) {
             formatModbusAddress(rq.address, result.address, sizeof(result.address));
+        } else if (rq.module == Module::MQTT) {
+            snprintf(result.address, sizeof(result.address), "%s", rq.topic);
         }
+        // Cut by the buffer it could end inside a character, and one invalid byte spoils the log line.
+        size_t addressLength = 0;
+        if (!utf8TextLength((const uint8_t*)result.address, strlen(result.address), true, &addressLength)) addressLength = 0;
+        result.address[addressLength] = '\0';
 
         uint8_t octets[4];
         Gateway::TargetCheck target = Gateway::validateTarget(rq.ip, octets);
@@ -434,16 +473,18 @@ namespace GatewayExec
             if (!_prepareHttp(rq, context, buffers, &expansion, result)) return;
         } else if (rq.module == Module::TCP || rq.module == Module::UDP) {
             if (!_preparePayload(rq, context, buffers, &expansion, result)) return;
+        } else if (rq.module == Module::MQTT) {
+            if (!_prepareMqtt(rq, context, buffers, &expansion, result)) return;
         }
 
-        const char* expandedPath = (const char*)buffers.path;
         PolicyRequest policy = {};
         policy.module = rq.module;
         memcpy(policy.ip, octets, 4);
         policy.port = rq.port;
         policy.access = rq.access;
         policy.method = rq.method;
-        policy.path = expandedPath;
+        policy.path = http ? (const char*)buffers.path : nullptr;
+        policy.topic = rq.topic;
         policy.hasBody = http && buffers.bodyLength > 0;
         policy.declaredRead = rq.declaredRead;
         policy.function = rq.module == Module::MODBUS_TCP
@@ -490,6 +531,7 @@ namespace GatewayExec
         prepared.deadline = start + rq.timeoutMs;
         prepared.wire = buffers.wire;
         prepared.wireLength = buffers.wireLength;
+        prepared.connectLength = buffers.connectLength;
         if (rq.module == Module::HTTPS && !rq.probeOnly) parseHexDigest(rq.certSha256, prepared.pin);
         prepared.checkMac = mac.action == MacAction::COMPARE;
         memcpy(prepared.mac, rq.mac, 6);
@@ -497,7 +539,8 @@ namespace GatewayExec
 
         // Audit: writes change a LAN device, so they are logged at INFO; reads (every poll) only at DEBUG.
         if (verdict == Verdict::WRITE) {
-            LOG_INFO("Gateway %s: %s write by entry %d %s:%u %s", rq.callerId, moduleName(rq.module), entryIndex, rq.ip, rq.port, result.address);
+            LOG_INFO("Gateway %s: %s write by entry %d %s:%u %s", rq.callerId, moduleName(rq.module), entryIndex, rq.ip, rq.port,
+                     rq.topic != nullptr ? rq.topic : result.address);
         } else {
             LOG_DEBUG("Gateway %s: %s read %s:%u %s", rq.callerId, moduleName(rq.module), rq.ip, rq.port, result.address);
         }
@@ -509,6 +552,7 @@ namespace GatewayExec
             case Module::MODBUS_TCP: runModbus(prepared, result); break;
             case Module::TCP: runTcp(prepared, result); break;
             case Module::UDP: runUdp(prepared, result); break;
+            case Module::MQTT: runMqtt(prepared, result); break;
         }
     }
 

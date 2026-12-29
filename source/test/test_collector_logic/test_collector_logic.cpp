@@ -489,6 +489,7 @@ static void test_udp_and_tcp_classing(void) {
                 "steps[0]");
     expectValid(set(job("t", "tcp", "192.168.1.82", 4000, R"([{"id":"t","args":{"idle_ms":300}}])")));
     expectError(set(job("t", "udp", "192.168.1.82", 4000, R"([{"id":"t","args":{"wait_ms":300}}])")), "BAD_JOB", "t", "payload_b64");
+    expectError(set(job("m", "mqtt", "192.168.1.82", 1883, R"([{"id":"m","args":{}}])")), "BAD_JOB", "m", "module");
     expectError(set(job("t", "udp", "192.168.1.82", 4000, R"([{"id":"t","args":{"payload_b64":"!!!!"}}])")), "BAD_JOB", "t", "payload_b64");
 }
 

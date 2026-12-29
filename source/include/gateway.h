@@ -10,7 +10,7 @@
 
 // LAN gateway (openspec capability: lan-gateway). The cloud sends one generic
 // primitive per IoT Command (ping, net_scan, http_request, https_request,
-// tls_probe, modbus_read/write, udp_send, tcp_request) and the device runs it
+// tls_probe, modbus_read/write, udp_send, tcp_request, mqtt_publish) and the device runs it
 // against private IPv4 targets through the executor (gateway_executor.h). The
 // discovery ops (wifi_scan, discover, udp_listen, mdns_query) run here without a
 // cloud target address. `batch` runs several of them in order in one command.

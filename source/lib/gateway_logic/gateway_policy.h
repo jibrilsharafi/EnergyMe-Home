@@ -14,7 +14,7 @@
 namespace GatewayLogic {
 
 // Ids are persisted in the grant blob: never renumber.
-enum class Module : uint8_t { HTTP = 1, HTTPS = 2, MODBUS_TCP = 3, TCP = 4, UDP = 5 };
+enum class Module : uint8_t { HTTP = 1, HTTPS = 2, MODBUS_TCP = 3, TCP = 4, UDP = 5, MQTT = 6 };
 bool parseModule(const char *text, Module *out);
 const char *moduleName(Module module);
 
@@ -77,7 +77,7 @@ struct GrantEntry {
     Module module;
     bool wildcard; // allow: ["*"]
     uint8_t allowCount;
-    // Path or Modbus range text (NUL-padded, not terminated at 48 bytes).
+    // Path, topic or Modbus range text (NUL-padded, not terminated at 48 bytes).
     uint8_t allow[GRANT_ALLOW_MAX][GRANT_ALLOW_SLOT_BYTES];
 };
 
@@ -131,6 +131,8 @@ struct PolicyRequest {
     size_t valueCount;
     // tcp/udp
     size_t payloadLength;
+    // mqtt: always a write
+    const char *topic;
 };
 
 enum class Verdict { READ, WRITE, BAD_ARGS };

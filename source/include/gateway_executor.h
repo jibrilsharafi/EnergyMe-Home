@@ -11,7 +11,7 @@
 #include "gateway_template.h"
 
 // Gateway executor (openspec capability: gateway-modules): one request/result
-// contract for every LAN protocol module (http, https, modbus_tcp, tcp, udp),
+// contract for every LAN protocol module (http, https, modbus_tcp, tcp, udp, mqtt),
 // the template expansion stage, read/write classification and the write grants.
 // Runs synchronously in the gateway task; callers are the IoT Command adapter
 // (gateway.cpp) and, later, the collector scheduler. Modules know protocols,
@@ -90,6 +90,14 @@ namespace GatewayExec
         size_t payloadBytesLength = 0;
         uint32_t idleMs = 0;
         uint32_t waitMs = 0;
+
+        // mqtt: one publish of payloadBytes (may be empty)
+        const char* topic = nullptr;    // literal
+        const char* clientId = nullptr; // literal
+        const char* username = nullptr; // templated
+        const char* password = nullptr; // templated
+        uint8_t qos = 1;
+        bool retain = false;
 
         // Resolver chain for this request only (no global registry).
         const GatewayLogic::Resolver* resolvers = nullptr;

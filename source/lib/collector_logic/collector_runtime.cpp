@@ -85,6 +85,7 @@ StepFate stepFate(Module module, bool ok, const char *reasonCode, bool connected
         case Module::HTTP:
         case Module::HTTPS:
         case Module::TCP: return badResponse ? StepFate::PART_CONTINUE : StepFate::STOP;
+        case Module::MQTT: break; // never a job module
     }
     return StepFate::STOP;
 }

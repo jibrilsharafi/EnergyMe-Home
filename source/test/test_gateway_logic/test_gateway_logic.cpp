@@ -502,12 +502,13 @@ void run_gateway_policy_tests(void);
 void run_gateway_template_tests(void);
 void run_gateway_stream_tests(void);
 void run_gateway_discovery_tests(void);
+void run_gateway_mqtt_tests(void);
 
 void test_batch_ops() {
     TEST_ASSERT_TRUE(parseOp("batch") == Op::BATCH);
     TEST_ASSERT_EQUAL_STRING("batch", opName(Op::BATCH));
     for (const char *op : {"ping", "http_request", "https_request", "tls_probe", "modbus_read", "modbus_write", "udp_send", "tcp_request",
-                           "wifi_scan", "discover", "udp_listen", "mdns_query"}) {
+                           "wifi_scan", "discover", "udp_listen", "mdns_query", "mqtt_publish"}) {
         TEST_ASSERT_TRUE_MESSAGE(isBatchOp(parseOp(op)), op);
     }
     for (const char *op : {"batch", "net_scan", "secret_set", "secret_delete", "tunnel_open", "tunnel_close", "collector_status", "telnet"}) {
@@ -577,5 +578,6 @@ int main(int, char **) {
     run_gateway_template_tests();
     run_gateway_stream_tests();
     run_gateway_discovery_tests();
+    run_gateway_mqtt_tests();
     return UNITY_END();
 }
