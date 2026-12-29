@@ -1,0 +1,136 @@
+--- a/AsyncJson.cpp
++++ b/AsyncJson.cpp
+@@ -218,7 +218,7 @@
+ 
+       // this check allows request->_tempObject to be initialized from a middleware
+       if (request->_tempObject == NULL) {
+-        request->_tempObject = calloc(total + 1, sizeof(uint8_t));  // null-terminated string
++        request->_tempObject = ps_calloc(total + 1, sizeof(uint8_t));  // null-terminated string, in PSRAM as it is allocated before the login
+         if (request->_tempObject == NULL) {
+           async_ws_log_e("Failed to allocate");
+           request->abort();
+--- a/ESPAsyncWebServer.h
++++ b/ESPAsyncWebServer.h
+@@ -66,6 +66,7 @@
+ #endif
+ 
+ #include "./literals.h"
++#include "./request_budget.h"
+ 
+ // See https://github.com/ESP32Async/ESPAsyncWebServer/commit/3d3456e9e81502a477f6498c44d0691499dda8f9#diff-646b25b11691c11dce25529e3abce843f0ba4bd07ab75ec9eee7e72b06dbf13fR388-R392
+ // This setting slowdown chunk serving but avoids crashing or deadlocks in the case where slow chunk responses are created, like file serving form SD Card
+@@ -498,6 +499,12 @@
+   void _parsePlainPostChar(uint8_t data);
+   void _parseMultipartPostByte(uint8_t data, bool last);
+   void _addGetParams(const String &params);
++  RequestBudget _budget;
++  // Counts bytes about to be stored: false when the request is over its budget
++  bool _fits(size_t newBytes) {
++    return _budget.fits(newBytes, _headers.size() + _params.size());
++  }
++  void _refuse(int code);
+ 
+   void _handleUploadStart();
+   void _handleUploadByte(uint8_t data, bool last);
+--- a/WebRequest.cpp
++++ b/WebRequest.cpp
+@@ -149,6 +149,10 @@
+           break;
+         }
+       }
++      if (!_fits(std::min(i + 1, len))) {
++        _refuse(431);
++        return;
++      }
+       if (i == len) {  // No new line, just add the buffer in _temp
+         char ch = str[len - 1];
+         str[len - 1] = 0;
+@@ -219,7 +223,7 @@
+           _parsedLength += len;
+         } else if (needParse) {
+           size_t i;
+-          for (i = 0; i < len; i++) {
++          for (i = 0; i < len && _fits(1); i++) {
+             _parsedLength++;
+             _parsePlainPostChar(((uint8_t *)buf)[i]);
+           }
+@@ -227,6 +231,10 @@
+           _parsedLength += len;
+         }
+       }
++      if (!_fits(0)) {
++        _refuse(413);
++        return;
++      }
+       if (_parsedLength == _contentLength) {
+         _parseState = PARSE_REQ_END;
+         _runMiddlewareChain();
+@@ -237,6 +245,13 @@
+   }
+ }
+ 
++// Answers with an error without running any middleware or handler.
++void AsyncWebServerRequest::_refuse(int code) {
++  _parseState = PARSE_REQ_END;  // whatever else arrives is ignored
++  send(code);
++  _send();
++}
++
+ void AsyncWebServerRequest::_onPoll() {
+   std::shared_ptr<AsyncWebServerRequest> self = _this;  // Ensure we stay in scope over the function
+   // os_printf("p\n");
+@@ -295,7 +310,7 @@
+ 
+ void AsyncWebServerRequest::_addGetParams(const String &params) {
+   size_t start = 0;
+-  while (start < params.length()) {
++  while (start < params.length() && _fits(0)) {
+     int end = params.indexOf('&', start);
+     if (end < 0) {
+       end = params.length();
+@@ -365,6 +380,13 @@
+       // useful for very specialized purposes.
+       size_t curLen = std::min(_chunkSize - _chunkOffset, len - i);
+ 
++      // Handlers size their buffer from the announced length: a longer body would overflow it.
++      // Fixed upstream after 3.12.1 (ESPAsyncWebServer #523).
++      if (_contentLength && curLen > _contentLength - _chunkStartIndex) {
++        _refuse(400);
++        return false;
++      }
++
+       // On the final zero-length chunk, _chunkSize - _chunkOffset
+       // will be zero, so we will call handleBody with a zero size,
+       // marking the end of the data stream.
+@@ -782,6 +804,11 @@
+     _itemType = asyncsrv::emptyString;
+   }
+ 
++  // Everything is stored except the content of a file, which goes to its handler
++  if ((!_itemIsFile || _multiParseState == PARSE_HEADERS) && !_fits(1)) {
++    return;
++  }
++
+   if (_multiParseState == WAIT_FOR_RETURN1) {
+     if (data != '\r') {
+       itemWriteByte(data);
+@@ -846,7 +873,7 @@
+           // in the upload handler to correctly handle multiple file uploads within the same request.
+           // Example: Content-Disposition: form-data; name="fw"; filename="firmware.bin"
+           // See: https://github.com/ESP32Async/ESPAsyncWebServer/discussions/328
+-          if (_itemIsFile && _itemName.length() && _itemFilename.length()) {
++          if (_itemIsFile && _itemName.length() && _itemFilename.length() && _fits(_itemName.length() + _itemFilename.length())) {
+             // add new parameters for this content-disposition
+             _params.emplace_back(T_name, _itemName, true, true);
+             _params.emplace_back(T_filename, _itemFilename, true, true);
+@@ -917,6 +944,10 @@
+       _parseMultipartPostByte(data, last);
+     } else if (_boundaryPosition == _boundary.length() - 1) {
+       _multiParseState = DASH3_OR_RETURN2;
++      // The same name and value can reach this point many times: count every copy
++      if (!_fits(_itemName.length() + _itemFilename.length() + _itemValue.length())) {
++        return;
++      }
+       if (!_itemIsFile) {
+         _params.emplace_back(_itemName, _itemValue, true);
+       } else {
