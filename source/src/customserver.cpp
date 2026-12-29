@@ -1665,7 +1665,7 @@ namespace CustomServer
         // middleware, so without this an attacker could move password guessing to the upload
         // routes and never be slowed: every attempt would run a full digest check here, and a
         // correct guess would reach Update.begin() before the middleware's 429 could mask it.
-        // The middleware still records the failure afterwards from the 401 this leaves set.
+        // For the same reason a failure is counted here, not left to the middleware.
         uint32_t retryAfterSeconds = 0;
         if (authLockout.isSourceLocked(request, retryAfterSeconds))
         {
@@ -1684,6 +1684,7 @@ namespace CustomServer
         {
             LOG_WARNING("Refused an unauthenticated upload from %s before any data was written",
                         request->client()->remoteIP().toString().c_str());
+            authLockout.countFailure(request);
             request->requestAuthentication(AsyncAuthType::AUTH_DIGEST, WEBSERVER_REALM, "The password is incorrect. Please try again.");
             return true;
         }

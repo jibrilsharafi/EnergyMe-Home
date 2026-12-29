@@ -220,13 +220,7 @@ public:
             // loads. Only a rejection of credentials that were actually supplied is a failed
             // login - and an attacker must supply credentials to test a password, so nothing
             // defensive is given up. Credential-less flooding is the rate limiter's job.
-            if (request->hasHeader("Authorization") && AuthLockout::recordFailure(_table, address, nowMs)) {
-                // Log and count once, on the failure that crosses the threshold - so a
-                // sustained attack is visible in the log and, via the counter, surfaces as a
-                // device issue the owner (and the cloud shadow) can see.
-                statistics.webServerAuthLockouts++;
-                LOG_WARNING("Locked out %s after repeated failed logins", request->client()->remoteIP().toString().c_str());
-            }
+            countFailure(request);
             return;
         }
 
@@ -262,7 +256,24 @@ public:
         return AuthLockout::isLocked(_table, (uint32_t)client->remoteIP(), _clock ? _clock() : 0, retryAfterSeconds);
     }
 
+    // Counts a rejected login once per request, if credentials were supplied. Those same handlers call
+    // it as soon as they reject one: a request refused for its size, or closed early, never reaches run().
+    void countFailure(AsyncWebServerRequest *request) {
+        AsyncClient *client = request->client();
+        if (client == nullptr || !request->hasHeader("Authorization") || request->hasAttribute(COUNTED_ATTRIBUTE)) return;
+        request->setAttribute(COUNTED_ATTRIBUTE, true);
+        if (AuthLockout::recordFailure(_table, (uint32_t)client->remoteIP(), _clock ? _clock() : 0)) {
+            // Log and count once, on the failure that crosses the threshold - so a
+            // sustained attack is visible in the log and, via the counter, surfaces as a
+            // device issue the owner (and the cloud shadow) can see.
+            statistics.webServerAuthLockouts++;
+            LOG_WARNING("Locked out %s after repeated failed logins", client->remoteIP().toString().c_str());
+        }
+    }
+
 private:
+    static constexpr const char *COUNTED_ATTRIBUTE = "loginFailureCounted";
+
     // Touched only from the AsyncTCP task - every middleware and handler runs there - so it is
     // not shared state and takes no mutex. Do not read it from another task without adding one.
     AuthLockout::Table _table;
