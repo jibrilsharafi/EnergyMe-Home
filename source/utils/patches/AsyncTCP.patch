@@ -1,6 +1,18 @@
 --- a/AsyncTCP.cpp
 +++ b/AsyncTCP.cpp
-@@ -784,6 +784,9 @@
+@@ -471,6 +471,11 @@
+     return ERR_MEM;
+   }
+   if (pb) {
++    // An Ethernet frame stays in internal RAM until the service task reads it: queue a copy in PSRAM.
++    if (pbuf *copy = pbuf_clone(PBUF_RAW, PBUF_RAM, pb)) {
++      pbuf_free(pb);
++      pb = copy;
++    }
+     // ets_printf("+R: 0x%08x\n", pcb);
+     e->recv.pcb = pcb;
+     e->recv.pb = pb;
+@@ -784,6 +789,9 @@
  }
  
  AsyncClient::~AsyncClient() {
@@ -10,7 +22,7 @@
    if (_pcb) {
      _close();
    }
-@@ -1079,6 +1082,9 @@
+@@ -1079,6 +1087,9 @@
  }
  
  int8_t AsyncClient::_recv(tcp_pcb *pcb, pbuf *pb, int8_t err) {
@@ -20,7 +32,7 @@
    while (pb != NULL) {
      _rx_last_packet = millis();
      // we should not ack before we assimilate the data
-@@ -1092,6 +1098,13 @@
+@@ -1092,6 +1103,13 @@
        if (_recv_cb) {
          async_tcp_log_elapsed("onData", _recv_cb(_recv_cb_arg, this, b->payload, b->len));
        }
@@ -34,7 +46,7 @@
        if (!_ack_pcb) {
          _rx_ack_len += b->len;
        } else if (_pcb) {
-@@ -1100,6 +1113,7 @@
+@@ -1100,6 +1118,7 @@
        pbuf_free(b);
      }
    }
