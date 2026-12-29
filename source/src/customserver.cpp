@@ -38,7 +38,7 @@ namespace CustomServer
 
     static AsyncWebServer server(WEBSERVER_PORT);
     static AsyncAuthenticationMiddleware digestAuth;
-    static AsyncRateLimitMiddleware rateLimit;
+    static RateLimitMiddleware rateLimit;
     static CustomMiddleware customMiddleware;
     static DefaultPasswordGuardMiddleware defaultPasswordGuard;
     static AuthLockoutMiddleware authLockout;
@@ -354,9 +354,7 @@ namespace CustomServer
         // anything registered after it never runs on a 401 - which meant the limiter was not
         // merely mistuned on the failed-login path, it was unreachable. Measured before this
         // change: 400 consecutive failed logins, zero 429 (issue #197).
-        rateLimit.setMaxRequests(WEBSERVER_MAX_REQUESTS);
-        rateLimit.setWindowSize(WEBSERVER_WINDOW_SIZE_SECONDS);
-
+        //
         // Only unauthenticated requests count toward the ceiling - the owner's authenticated
         // traffic is never throttled. See UnauthenticatedRateLimitMiddleware.
         unauthRateLimit.setInner(&rateLimit);

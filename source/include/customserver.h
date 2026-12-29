@@ -10,6 +10,7 @@
 #include <AdvancedLogger.h>
 #include <ArduinoJson.h>
 #include <AsyncJson.h>
+#include <esp_timer.h>
 #include <HTTPClient.h>
 #include <Update.h>
 #include "esp_ota_ops.h"
@@ -30,6 +31,7 @@
 #include "led.h"
 #include "web_auth_gate.h"
 #include "auth_lockout.h"
+#include "rate_limit.h"
 
 // Rate limiting
 #define WEBSERVER_MAX_REQUESTS 6000
@@ -163,6 +165,24 @@ inline bool hasCredentials(AsyncWebServerRequest *request) {
     return request->authType() != AsyncAuthType::AUTH_NONE;
 }
 
+class RateLimitMiddleware : public AsyncMiddleware {
+public:
+    void run(AsyncWebServerRequest *request, ArMiddlewareNext next) override {
+        uint32_t retryAfterSeconds = 0;
+        // Not millis64(): utils.h includes this header before declaring it
+        if (RateLimit::allow(_window, WEBSERVER_MAX_REQUESTS, WEBSERVER_WINDOW_SIZE_SECONDS, uint64_t(esp_timer_get_time()) / 1000, retryAfterSeconds)) {
+            next();
+            return;
+        }
+        AsyncWebServerResponse *response = request->beginResponse(HTTP_CODE_TOO_MANY_REQUESTS);
+        response->addHeader("Retry-After", retryAfterSeconds);
+        request->send(response);
+    }
+
+private:
+    RateLimit::Window _window;
+};
+
 // Applies the generic request ceiling to UNAUTHENTICATED requests only.
 //
 // A local-first meter's authenticated caller is its owner; throttling their dashboard, Home
@@ -178,7 +198,7 @@ inline bool hasCredentials(AsyncWebServerRequest *request) {
 // generous global ceiling is harmless here.
 class UnauthenticatedRateLimitMiddleware : public AsyncMiddleware {
 public:
-    void setInner(AsyncRateLimitMiddleware *inner) { _inner = inner; }
+    void setInner(RateLimitMiddleware *inner) { _inner = inner; }
 
     void run(AsyncWebServerRequest *request, ArMiddlewareNext next) override {
         if (hasCredentials(request) || _inner == nullptr) { next(); return; }
@@ -186,7 +206,7 @@ public:
     }
 
 private:
-    AsyncRateLimitMiddleware *_inner = nullptr;
+    RateLimitMiddleware *_inner = nullptr;
 };
 
 // Throttles repeated failed logins per source address.
