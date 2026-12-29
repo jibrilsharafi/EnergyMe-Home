@@ -42,12 +42,22 @@ enum class Code : uint8_t {
     AuthBruteForce,           // event: a source was locked out for repeated failed web logins
     OverTemperature,          // sustained high internal die temperature
     RecoveryModeActive,       // boot-loop ladder put the device in a degraded boot
+    Ade7953NotResponding,     // the meter IC did not answer at boot: nothing is measured
     Count
 };
 
 const char* codeToString(Code code);
 const char* severityToString(Severity severity);
 Severity codeSeverity(Code code);
+
+// What an issue shows on the status LED. Not derived from the severity: an error may
+// already have its own colour (safe mode), and most warnings are not worth a colour
+// the owner cannot act on from the panel.
+enum class LedSignal : uint8_t {
+    None,
+    Attention, // Working, but the owner has something to fix. Acknowledging it turns it off
+    Fault,     // Not measuring. Shown until the condition is gone, acknowledged or not
+};
 
 // ============================================================================
 // Lifecycle (ISA-18.2-lite four-state machine)
@@ -85,6 +95,9 @@ State applyAck(State current);
 inline bool isVisible(State s) { return s != State::Inactive; }
 inline bool isActive(State s) { return s == State::ActiveUnacked || s == State::ActiveAcked; }
 inline bool isUnacked(State s) { return s == State::ActiveUnacked || s == State::ClearedUnacked; }
+
+// LED signal of one instance, activeForMs after its condition was raised.
+LedSignal ledSignal(Code code, State state, uint64_t activeForMs);
 
 // ============================================================================
 // Window evidence helpers

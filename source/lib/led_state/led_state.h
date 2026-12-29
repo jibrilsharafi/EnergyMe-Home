@@ -32,17 +32,19 @@ namespace LedState {
 // Priority layers, lowest first. The numeric values ARE the priority order:
 // resolve() scans from the highest value down and returns the first occupied slot.
 //
-// USER sits directly above STATUS, not at the bottom. STATUS is the ambient
+// USER sits above STATUS, not at the bottom. STATUS is the ambient
 // baseline - the firmware occupies it at boot and never releases it, so a user
 // colour underneath could never be seen on a healthy device, which would make the
-// whole API inert. Above STATUS it replaces the ambient indication and nothing
-// else: every layer that carries an actual event still outranks it.
+// whole API inert. Above STATUS and ATTENTION it replaces the ambient indications
+// and nothing else: every layer above it still outranks it.
 enum class Layer : uint8_t {
     STATUS = 0,    // Ambient status: boot stage, healthy. Always occupied.
-    USER = 1,      // REST API / home automation
-    NETWORK = 2,   // WiFi and connectivity
-    ALERT = 3,     // Button feedback, updates, recoverable faults
-    CRITICAL = 4,
+    ATTENTION = 1, // Working, but an open issue needs the owner. Below USER: who drives the LED as a light keeps it
+    USER = 2,      // REST API / home automation
+    NETWORK = 3,   // WiFi and connectivity
+    FAULT = 4,     // Not measuring. Above NETWORK: a dead meter matters more than its link
+    ALERT = 5,     // Button feedback, updates, recoverable faults
+    CRITICAL = 6,
     Count
 };
 
@@ -59,6 +61,7 @@ enum class Pattern : uint8_t {
     PULSE,          // 1000 ms fade up, 1000 ms fade down
     DOUBLE_BLINK,   // 100 on, 100 off, 100 on, 900 off
     DISCO,          // always lit, a new palette colour every DISCO_STEP_MS
+    BREATHE,        // 2000 ms fade down to BREATHE_MIN_PERMILLE, 2000 ms back up, never dark
     Count
 };
 
@@ -69,6 +72,8 @@ constexpr uint8_t PATTERN_COUNT = (uint8_t)Pattern::Count;
 constexpr uint64_t BLINK_SLOW_HALF_MS = 1000;
 constexpr uint64_t BLINK_FAST_HALF_MS = 250;
 constexpr uint64_t PULSE_HALF_MS = 1000;
+constexpr uint64_t BREATHE_HALF_MS = 2000;
+constexpr uint32_t BREATHE_MIN_PERMILLE = 600;  // Of the configured brightness. Alive, but not a blink
 constexpr uint64_t DOUBLE_BLINK_SEGMENT_MS = 100;
 constexpr uint64_t DOUBLE_BLINK_CYCLE_MS = 1200;
 
@@ -83,7 +88,7 @@ constexpr uint8_t MAX_BRIGHTNESS_PERCENT = 100;
 // not silenced by a configured brightness of 0. Indexed by Layer, so a new layer
 // cannot forget to state one.
 //
-// CRITICAL (safe mode, factory reset) gets a properly visible floor. ALERT (button
+// CRITICAL (safe mode, factory reset) and FAULT (not measuring) get a properly visible floor. ALERT (button
 // feedback, updates) gets the barely-visible 1% the call sites were already asking
 // for: enough to confirm a press in the dark without lighting the room.
 //
@@ -93,8 +98,10 @@ constexpr uint8_t MAX_BRIGHTNESS_PERCENT = 100;
 // whole device at 1% afterwards, not just the indication that needed it.
 constexpr uint8_t LAYER_MIN_BRIGHTNESS_PERCENT[] = {
     0,   // STATUS
+    0,   // ATTENTION
     0,   // USER
     0,   // NETWORK
+    10,  // FAULT
     1,   // ALERT
     10,  // CRITICAL
 };

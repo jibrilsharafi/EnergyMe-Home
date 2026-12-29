@@ -140,6 +140,7 @@ namespace Ade7953
 
     // FreeRTOS task handles and control flags
     static TaskHandle_t _meterReadingTaskHandle = NULL;
+    static bool _notResponding = false; // Set once in begin(), before any reader exists
     static bool _meterReadingTaskShouldRun = false;
     
     static TaskHandle_t _energySaveTaskHandle = NULL;
@@ -415,6 +416,7 @@ namespace Ade7953
 
         if (!_verifyCommunication()) {
             LOG_ERROR("Failed to communicate with ADE7953");
+            _notResponding = true;
             return false;
         }
         LOG_DEBUG("Communication with ADE7953 verified");
@@ -462,6 +464,8 @@ namespace Ade7953
 
         return true;
     }
+
+    bool isNotResponding() { return _notResponding; }
 
     void stop() {
         LOG_DEBUG("Stopping ADE7953...");

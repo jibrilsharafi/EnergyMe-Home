@@ -14,11 +14,12 @@ constexpr uint32_t FULL_PERMILLE = 1000;
 // Indexed by the enum value, so each name is stated once and both directions read
 // from it. Matches the table idiom in issue_logic and shadow_logic.
 const char *const PATTERN_NAMES[] = {"off",   "solid",        "blink_slow", "blink_fast",
-                                     "pulse", "double_blink", "disco"};
+                                     "pulse", "double_blink", "disco",      "breathe"};
 static_assert(sizeof(PATTERN_NAMES) / sizeof(PATTERN_NAMES[0]) == PATTERN_COUNT,
               "Every pattern needs a wire name");
 
-const char *const LAYER_NAMES[] = {"status", "user", "network", "alert", "critical"};
+const char *const LAYER_NAMES[] = {"status",  "attention", "user",    "network",
+                                   "fault",   "alert",     "critical"};
 static_assert(sizeof(LAYER_NAMES) / sizeof(LAYER_NAMES[0]) == LAYER_COUNT,
               "Every layer needs a wire name");
 
@@ -27,7 +28,7 @@ uint64_t _elapsed(const Slot &slot, uint64_t nowMs) {
 }
 
 // The single place brightness enters the output. factorPermille is the waveform's
-// own dimming (only PULSE uses anything but full), folded into the same multiply so
+// own dimming (only PULSE and BREATHE use anything but full), folded into the same multiply so
 // that brightness cannot be applied twice - which is what made PULSE peak at
 // brightness squared before this module existed.
 uint8_t _scale(uint8_t value, uint8_t brightnessPercent, uint32_t factorPermille) {
@@ -54,6 +55,19 @@ uint32_t _pulseFactorPermille(uint64_t elapsedMs) {
     const uint64_t cycle = elapsedMs % (2 * PULSE_HALF_MS);
     const uint64_t rising = cycle < PULSE_HALF_MS ? cycle : (2 * PULSE_HALF_MS) - cycle;
     return (uint32_t)((rising * FULL_PERMILLE) / PULSE_HALF_MS);
+}
+
+// Same triangle, inverted and compressed so it starts at full and never goes dark.
+uint32_t _breatheFactorPermille(uint64_t elapsedMs) {
+    const uint64_t cycle = elapsedMs % (2 * BREATHE_HALF_MS);
+    const uint64_t depth = cycle < BREATHE_HALF_MS ? cycle : (2 * BREATHE_HALF_MS) - cycle;
+    return FULL_PERMILLE - (uint32_t)((depth * (FULL_PERMILLE - BREATHE_MIN_PERMILLE)) / BREATHE_HALF_MS);
+}
+
+uint32_t _factorPermille(Pattern pattern, uint64_t elapsedMs) {
+    if (pattern == Pattern::PULSE) { return _pulseFactorPermille(elapsedMs); }
+    if (pattern == Pattern::BREATHE) { return _breatheFactorPermille(elapsedMs); }
+    return FULL_PERMILLE;
 }
 
 bool _blinkIsOn(uint64_t elapsedMs, uint64_t halfPeriodMs) {
@@ -157,6 +171,7 @@ bool isOn(Pattern pattern, uint64_t elapsedMs) {
     switch (pattern) {
     case Pattern::SOLID:
     case Pattern::DISCO:
+    case Pattern::BREATHE:
         return true;
 
     case Pattern::BLINK_SLOW:
@@ -185,8 +200,7 @@ Rgb render(Pattern pattern, Rgb color, uint64_t elapsedMs, uint8_t brightnessPer
     if (brightnessPercent > MAX_BRIGHTNESS_PERCENT) { brightnessPercent = MAX_BRIGHTNESS_PERCENT; }
     if (!isOn(pattern, elapsedMs)) { return Rgb{}; }
 
-    const uint32_t factor = pattern == Pattern::PULSE ? _pulseFactorPermille(elapsedMs) : FULL_PERMILLE;
-    return _scaleColor(color, brightnessPercent, factor);
+    return _scaleColor(color, brightnessPercent, _factorPermille(pattern, elapsedMs));
 }
 
 Rgb discoColor(uint32_t seed, uint64_t elapsedMs) {

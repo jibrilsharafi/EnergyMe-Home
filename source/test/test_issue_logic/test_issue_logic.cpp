@@ -13,6 +13,7 @@
 
 #include <unity.h>
 #include <cstring>
+#include <initializer_list>
 #include "issue_logic.h"
 
 using namespace IssueLogic;
@@ -44,6 +45,42 @@ void test_severity_mapping(void) {
     TEST_ASSERT_EQUAL(Severity::Error, codeSeverity(Code::RecoveryModeActive));
     TEST_ASSERT_EQUAL_STRING("recovery_mode_active", codeToString(Code::RecoveryModeActive));
     TEST_ASSERT_EQUAL(Severity::Warning, codeSeverity(Code::HeapLow));
+}
+
+// ============================================================================
+// LED signal
+// ============================================================================
+
+void test_led_fault_ignores_ack_and_follows_the_condition(void) {
+    for (Code code : {Code::Ade7953NotResponding, Code::Ade7953ReadFailures}) {
+        TEST_ASSERT_EQUAL(LedSignal::Fault, ledSignal(code, State::ActiveUnacked, 0));
+        TEST_ASSERT_EQUAL(LedSignal::Fault, ledSignal(code, State::ActiveAcked, 0));
+        TEST_ASSERT_EQUAL(LedSignal::None, ledSignal(code, State::ClearedUnacked, 0));
+    }
+}
+
+void test_led_attention_stops_on_ack_or_clear(void) {
+    for (Code code : {Code::ChannelPolarityMismatch, Code::OverTemperature}) {
+        TEST_ASSERT_EQUAL(LedSignal::Attention, ledSignal(code, State::ActiveUnacked, 0));
+        TEST_ASSERT_EQUAL(LedSignal::None, ledSignal(code, State::ActiveAcked, 0));
+        TEST_ASSERT_EQUAL(LedSignal::None, ledSignal(code, State::ClearedUnacked, 0));
+    }
+}
+
+void test_led_cloud_outage_waits_one_hour(void) {
+    const uint64_t hourMs = 3600000;
+    TEST_ASSERT_EQUAL(LedSignal::None, ledSignal(Code::CloudMqttDisconnected, State::ActiveUnacked, hourMs - 1));
+    TEST_ASSERT_EQUAL(LedSignal::Attention, ledSignal(Code::CloudMqttDisconnected, State::ActiveUnacked, hourMs));
+}
+
+void test_led_ignores_every_other_code(void) {
+    for (uint8_t i = 0; i < (uint8_t)Code::Count; i++) {
+        const Code code = (Code)i;
+        if (code == Code::Ade7953NotResponding || code == Code::Ade7953ReadFailures ||
+            code == Code::ChannelPolarityMismatch || code == Code::OverTemperature ||
+            code == Code::CloudMqttDisconnected) continue;
+        TEST_ASSERT_EQUAL(LedSignal::None, ledSignal(code, State::ActiveUnacked, UINT64_MAX));
+    }
 }
 
 // ============================================================================
@@ -305,6 +342,11 @@ int main(int argc, char **argv) {
 
     RUN_TEST(test_code_strings_are_unique_and_stable);
     RUN_TEST(test_severity_mapping);
+
+    RUN_TEST(test_led_fault_ignores_ack_and_follows_the_condition);
+    RUN_TEST(test_led_attention_stops_on_ack_or_clear);
+    RUN_TEST(test_led_cloud_outage_waits_one_hour);
+    RUN_TEST(test_led_ignores_every_other_code);
 
     RUN_TEST(test_step_raise_from_inactive);
     RUN_TEST(test_step_inactive_stays_inactive);

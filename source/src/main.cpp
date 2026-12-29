@@ -367,7 +367,7 @@ void setup()
   } else if (CrashMonitor::isInSafeMode()) {
     Led::setPurple(Led::PRIO_CRITICAL); // Purple = safe mode (restart protection)
   } else {
-    Led::setGreen(Led::PRIO_NORMAL);
+    Led::showHealthy();
   }
   
   printStatistics();
