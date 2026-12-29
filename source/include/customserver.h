@@ -156,6 +156,12 @@ public:
     }
 };
 
+// Whether the request carries a login. The library keeps the Authorization header here only, not among
+// the ones hasHeader() finds (see RequestBudget::keepsHeader).
+inline bool hasCredentials(AsyncWebServerRequest *request) {
+    return request->authType() != AsyncAuthType::AUTH_NONE;
+}
+
 // Applies the generic request ceiling to UNAUTHENTICATED requests only.
 //
 // A local-first meter's authenticated caller is its owner; throttling their dashboard, Home
@@ -174,7 +180,7 @@ public:
     void setInner(AsyncRateLimitMiddleware *inner) { _inner = inner; }
 
     void run(AsyncWebServerRequest *request, ArMiddlewareNext next) override {
-        if (request->hasHeader("Authorization") || _inner == nullptr) { next(); return; }
+        if (hasCredentials(request) || _inner == nullptr) { next(); return; }
         _inner->run(request, next);
     }
 
@@ -230,7 +236,7 @@ public:
         // this guard, a credential-less request that trips the global limiter comes back 429,
         // is read as "success", and clears a source's accumulated failures, letting an attacker
         // interleave floods to stay below the lockout threshold forever.
-        if (request->hasHeader("Authorization")) AuthLockout::recordSuccess(_table, address, nowMs);
+        if (hasCredentials(request)) AuthLockout::recordSuccess(_table, address, nowMs);
     }
 
     // The clock is injected rather than called directly: this header is pulled in by
@@ -263,7 +269,7 @@ public:
     // Counts a rejected login once per request, if credentials were supplied. Those same handlers call
     // it as soon as they reject one: a request refused for its size, or closed early, never reaches run().
     void countFailure(AsyncWebServerRequest *request, uint32_t address) {
-        if (!request->hasHeader("Authorization") || request->hasAttribute(COUNTED_ATTRIBUTE)) return;
+        if (!hasCredentials(request) || request->hasAttribute(COUNTED_ATTRIBUTE)) return;
         request->setAttribute(COUNTED_ATTRIBUTE, true);
         if (AuthLockout::recordFailure(_table, address, _clock ? _clock() : 0)) {
             // Log and count once, on the failure that crosses the threshold - so a
