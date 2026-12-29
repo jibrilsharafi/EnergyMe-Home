@@ -121,6 +121,8 @@ namespace Ade7953
     // Voltage dips and swells. Meter task only
     static VoltageEvents::State _voltageEvents;
     static VoltageEvents::LogBudget _voltageEventLogs;
+    static volatile uint16_t _nominalVoltage = VoltageEvents::NOMINAL_AUTOMATIC; // The meter task takes a change at the next reading
+    static volatile bool _nominalVoltageLoaded = false; // begin() can fail before the load, leaving the default in _nominalVoltage
 
     // Operational flags
     static bool _hasConfigurationChanged = false; // Flag to track if configuration has changed (needed since we will get an interrupt for CRC change)
@@ -280,6 +282,8 @@ namespace Ade7953
     // Voltage phase management
     static void _setVoltagePhaseFromPreferences();
     static bool _saveVoltagePhaseToPreferences(Phase voltagePhase, bool noNeutral);
+    static void _setNominalVoltageFromPreferences();
+    static bool _saveNominalVoltageToPreferences(uint16_t nominalVoltage);
     static bool _hasActiveSplitChannelLocked();
     static uint8_t _rearmPolarityOnVoltagePhaseChangeLocked();
 
@@ -442,6 +446,7 @@ namespace Ade7953
 
         // After the channels, before the meter task
         _setVoltagePhaseFromPreferences();
+        _setNominalVoltageFromPreferences();
 
         for (uint8_t i = 0; i < globalHwProfile->totalChannelCount; i++) {
             _setEnergyFromPreferences(i);
@@ -897,6 +902,45 @@ namespace Ade7953
             );
         }
         return true;
+    }
+
+    // Nominal voltage management
+    // ==========================
+
+    uint16_t getNominalVoltage() {
+        return _nominalVoltage;
+    }
+
+    bool isNominalVoltageLoaded() {
+        return _nominalVoltageLoaded;
+    }
+
+    uint16_t getNominalVoltageInUse() {
+        return VoltageEvents::nominalInUse(_voltageEvents, _v1Voltage, _nominalVoltage);
+    }
+
+    bool setNominalVoltage(uint16_t nominalVoltage) {
+        if (_refusedWhilePassive()) return false;
+        if (!VoltageEvents::isValidNominal(nominalVoltage)) {
+            LOG_WARNING("Invalid nominal voltage %u V (valid: 0 for automatic, or %u-%u)", nominalVoltage, VoltageEvents::NOMINAL_MIN, VoltageEvents::NOMINAL_MAX);
+            return false;
+        }
+        if (!acquireMutex(&_configMutex, CONFIG_MUTEX_TIMEOUT_MS)) {
+            LOG_ERROR("Failed to acquire config mutex for setNominalVoltage");
+            return false;
+        }
+        const uint16_t oldNominalVoltage = _nominalVoltage;
+        const bool stored = _saveNominalVoltageToPreferences(nominalVoltage);
+        if (stored) {
+            _nominalVoltage = nominalVoltage;
+            _nominalVoltageLoaded = true;
+        }
+        releaseMutex(&_configMutex);
+
+        if (stored && nominalVoltage != oldNominalVoltage) {
+            LOG_INFO("Nominal voltage changed from %u to %u V (0 is automatic)", oldNominalVoltage, nominalVoltage);
+        }
+        return stored;
     }
 
     // Channel data management
@@ -2482,7 +2526,8 @@ namespace Ade7953
     }
 
     void _handleVoltageThresholdInterrupt(VoltageEvents::Kind kind) {
-        if (_voltageEvents.isOpen) return; // OV comes again on every peak
+        // OV comes again on every peak. Without a reference the peak register belongs to the window that makes one
+        if (_voltageEvents.isOpen || _voltageEvents.nominal == 0) return;
         _readAndResetVoltagePeak();
         const uint64_t nowMs = millis64();
         // SAG comes at the end of the half line cycle that was too low
@@ -2522,7 +2567,7 @@ namespace Ade7953
         if (_isFailedRead(peak)) return;
 
         VoltageEvents::Thresholds thresholds;
-        if (!VoltageEvents::onWindow(_voltageEvents, _v1Voltage, (uint32_t)peak, thresholds)) return;
+        if (!VoltageEvents::onWindow(_voltageEvents, _v1Voltage, (uint32_t)peak, _nominalVoltage, thresholds)) return;
         writeRegister(SAGLVL_32, BIT_32, (int32_t)thresholds.dip);
         writeRegister(OVLVL_32, BIT_32, (int32_t)thresholds.swell);
         LOG_DEBUG("Voltage dip and swell thresholds set for %u V nominal", _voltageEvents.nominal);
@@ -5004,6 +5049,39 @@ namespace Ade7953
         _voltagePhasePersisted = true;
         LOG_DEBUG("Saved voltage phase %u (no neutral %d) to preferences", static_cast<unsigned>(voltagePhase), noNeutral);
         return true;
+    }
+
+    // Nominal voltage management
+    // ==========================
+
+    void _setNominalVoltageFromPreferences() {
+        Preferences preferences;
+        if (!preferences.begin(PREFERENCES_NAMESPACE_ADE7953, true)) {
+            LOG_ERROR("Failed to open Preferences for loading the nominal voltage, using automatic");
+            return;
+        }
+        const uint16_t nominalVoltage = preferences.getUShort(CONFIG_NOMINAL_VOLTAGE_KEY, VoltageEvents::NOMINAL_AUTOMATIC);
+        preferences.end();
+        _nominalVoltageLoaded = true;
+
+        if (!VoltageEvents::isValidNominal(nominalVoltage)) {
+            LOG_WARNING("Stored nominal voltage %u V is not valid, using automatic", nominalVoltage);
+            return;
+        }
+        _nominalVoltage = nominalVoltage;
+        LOG_DEBUG("Loaded nominal voltage %u V from preferences (0 is automatic)", nominalVoltage);
+    }
+
+    bool _saveNominalVoltageToPreferences(uint16_t nominalVoltage) {
+        Preferences preferences;
+        if (!preferences.begin(PREFERENCES_NAMESPACE_ADE7953, false)) {
+            LOG_ERROR("Failed to open Preferences for saving the nominal voltage");
+            return false;
+        }
+        const bool stored = preferences.putUShort(CONFIG_NOMINAL_VOLTAGE_KEY, nominalVoltage) == sizeof(uint16_t);
+        preferences.end();
+        if (!stored) LOG_ERROR("Failed to store the nominal voltage %u V", nominalVoltage);
+        return stored;
     }
 
     // The caller holds _channelDataMutex.

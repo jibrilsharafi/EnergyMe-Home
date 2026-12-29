@@ -3573,6 +3573,56 @@ paths:
         '500':
           $ref: '#/components/responses/InternalServerError'
 
+  /api/v1/ade7953/nominal-voltage:
+    get:
+      summary: Get the nominal voltage
+      description: Get the nominal mains voltage as set, 0 when it is automatic
+      tags:
+        - ADE7953
+      responses:
+        '200':
+          description: Current setting
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  nominalVoltage:
+                    $ref: '#/components/schemas/NominalVoltage'
+        '503':
+          description: The setting is not loaded (the meter did not initialize, or its storage could not be read)
+    put:
+      summary: Set the nominal voltage
+      description: |
+        Set the nominal mains voltage, or go back to automatic with 0.
+        Automatic takes the closest of 100, 120 and 230 V. Set a value only for a supply that none of them fits, such as 110 or 127 V.
+        It only sets when the voltage counts as too low or too high: the `voltage_out_of_range` issue and the voltage dips and swells, at 90% and 110% of it. No measurement changes.
+        The dip and swell thresholds follow after 50 readings of normal voltage, about 10 s at the default sample time.
+      tags:
+        - ADE7953
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - nominalVoltage
+              properties:
+                nominalVoltage:
+                  $ref: '#/components/schemas/NominalVoltage'
+      responses:
+        '200':
+          description: Nominal voltage updated successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
   /api/v1/ade7953/phase-check:
     get:
       summary: Get the setup phase check
@@ -5023,6 +5073,11 @@ components:
       type: boolean
       description: "Three-phase supply without neutral (3x230 V): the device's N is on the line after the voltage phase (1-2, 2-3, 3-1). Refused while a channel is split-phase 240V. Optional on PUT."
       example: false
+
+    NominalVoltage:
+      type: integer
+      description: Nominal mains voltage in volts, 100 to 240, or 0 for automatic
+      example: 0
 
     CtSpecification:
       type: object

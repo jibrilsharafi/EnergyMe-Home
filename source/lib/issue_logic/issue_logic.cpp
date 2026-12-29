@@ -130,17 +130,12 @@ Evidence readFailureEvidence(uint64_t failureDelta, uint64_t failureThreshold) {
     return (failureDelta >= failureThreshold) ? Evidence::Bad : Evidence::Good;
 }
 
-float nearestNominalVoltage(float voltage) {
-    return (std::fabs(voltage - 120.0f) < std::fabs(voltage - 230.0f)) ? 120.0f : 230.0f;
-}
-
 float nearestNominalFrequency(float frequency) {
     return (std::fabs(frequency - 50.0f) < std::fabs(frequency - 60.0f)) ? 50.0f : 60.0f;
 }
 
-Evidence voltageEvidence(float voltage, float fractionTolerance) {
+Evidence voltageEvidence(float voltage, float nominal, float fractionTolerance) {
     if (!(voltage > 0.0f) || std::isnan(voltage)) return Evidence::None; // no reading
-    float nominal = nearestNominalVoltage(voltage);
     return (std::fabs(voltage - nominal) > nominal * fractionTolerance) ? Evidence::Bad
                                                                         : Evidence::Good;
 }

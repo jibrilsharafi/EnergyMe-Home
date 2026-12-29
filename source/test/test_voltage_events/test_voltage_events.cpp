@@ -22,9 +22,10 @@ static const uint32_t CYCLE = 20;            // 50 Hz
 static uint32_t peakOf(float voltage) { return (uint32_t)(voltage * PEAK_PER_VOLT); }
 
 // Feeds a full reference and returns whether the thresholds had to be written. The shape scales the peak, not the RMS
-static bool learn(State& state, float voltage, Thresholds& thresholds, float shape = 1.0f) {
+static bool learn(State& state, float voltage, Thresholds& thresholds, float shape = 1.0f, uint16_t setNominal = NOMINAL_AUTOMATIC) {
     bool isChanged = false;
-    for (uint32_t i = 0; i < REFERENCE_WINDOWS; i++) isChanged = onWindow(state, voltage, (uint32_t)(peakOf(voltage) * shape), thresholds);
+    if (setNominal != state.setNominal) onWindow(state, voltage, 0, setNominal, thresholds); // Only takes the setting
+    for (uint32_t i = 0; i < REFERENCE_WINDOWS; i++) isChanged = onWindow(state, voltage, (uint32_t)(peakOf(voltage) * shape), setNominal, thresholds);
     return isChanged;
 }
 
@@ -54,25 +55,131 @@ static uint32_t run(State& state, Kind kind, const std::vector<float>& voltages,
 // ---------------------------------------------------------------------------
 
 void test_nominal_is_the_closest(void) {
-    TEST_ASSERT_EQUAL_UINT16(230, nominalFor(231.5f));
-    TEST_ASSERT_EQUAL_UINT16(230, nominalFor(220.0f));
-    TEST_ASSERT_EQUAL_UINT16(230, nominalFor(240.0f));
-    TEST_ASSERT_EQUAL_UINT16(120, nominalFor(127.0f));
-    TEST_ASSERT_EQUAL_UINT16(120, nominalFor(117.0f));
-    TEST_ASSERT_EQUAL_UINT16(100, nominalFor(101.0f));
+    TEST_ASSERT_EQUAL_UINT16(230, nominalFor(231.5f, NOMINAL_AUTOMATIC));
+    TEST_ASSERT_EQUAL_UINT16(230, nominalFor(220.0f, NOMINAL_AUTOMATIC));
+    TEST_ASSERT_EQUAL_UINT16(230, nominalFor(240.0f, NOMINAL_AUTOMATIC));
+    TEST_ASSERT_EQUAL_UINT16(120, nominalFor(127.0f, NOMINAL_AUTOMATIC));
+    TEST_ASSERT_EQUAL_UINT16(120, nominalFor(117.0f, NOMINAL_AUTOMATIC));
+    TEST_ASSERT_EQUAL_UINT16(100, nominalFor(101.0f, NOMINAL_AUTOMATIC));
 }
 
 void test_no_nominal_outside_its_limits(void) {
-    TEST_ASSERT_EQUAL_UINT16(0, nominalFor(0.0f));
-    TEST_ASSERT_EQUAL_UINT16(0, nominalFor(89.0f));
-    TEST_ASSERT_EQUAL_UINT16(0, nominalFor(170.0f)); // 230 V in a brownout is not a 120 V supply
-    TEST_ASSERT_EQUAL_UINT16(0, nominalFor(200.0f));
-    TEST_ASSERT_EQUAL_UINT16(0, nominalFor(254.0f));
+    TEST_ASSERT_EQUAL_UINT16(0, nominalFor(0.0f, NOMINAL_AUTOMATIC));
+    TEST_ASSERT_EQUAL_UINT16(0, nominalFor(89.0f, NOMINAL_AUTOMATIC));
+    TEST_ASSERT_EQUAL_UINT16(0, nominalFor(170.0f, NOMINAL_AUTOMATIC)); // 230 V in a brownout is not a 120 V supply
+    TEST_ASSERT_EQUAL_UINT16(0, nominalFor(200.0f, NOMINAL_AUTOMATIC));
+    TEST_ASSERT_EQUAL_UINT16(0, nominalFor(254.0f, NOMINAL_AUTOMATIC));
+}
+
+void test_nominal_set_by_hand(void) {
+    TEST_ASSERT_EQUAL_UINT16(110, nominalFor(110.0f, 110));
+    TEST_ASSERT_EQUAL_UINT16(127, nominalFor(135.0f, 127));
+    TEST_ASSERT_EQUAL_UINT16(0, nominalFor(230.0f, 110)); // Wrong setting: no reference, no events
+}
+
+void test_valid_nominals(void) {
+    TEST_ASSERT_TRUE(isValidNominal(NOMINAL_AUTOMATIC));
+    TEST_ASSERT_TRUE(isValidNominal(100));
+    TEST_ASSERT_TRUE(isValidNominal(240));
+    TEST_ASSERT_FALSE(isValidNominal(1));
+    TEST_ASSERT_FALSE(isValidNominal(99));
+    TEST_ASSERT_FALSE(isValidNominal(241));
+}
+
+void test_nominal_in_use(void) {
+    State state;
+    TEST_ASSERT_EQUAL_UINT16(127, nominalInUse(state, 230.0f, 127));
+    // No reference yet: the closest, also outside its limits
+    TEST_ASSERT_EQUAL_UINT16(230, nominalInUse(state, 195.0f, NOMINAL_AUTOMATIC));
+    TEST_ASSERT_EQUAL_UINT16(100, nominalInUse(state, 100.0f, NOMINAL_AUTOMATIC));
+    // 105 V is low for a 120 V supply, not normal for a 100 V one
+    TEST_ASSERT_EQUAL_UINT16(120, nominalInUse(readyState(120.0f), 105.0f, NOMINAL_AUTOMATIC));
 }
 
 // ---------------------------------------------------------------------------
 // Reference and thresholds
 // ---------------------------------------------------------------------------
+
+void test_thresholds_follow_the_nominal_set(void) {
+    State state;
+    Thresholds thresholds;
+    TEST_ASSERT_TRUE(learn(state, 127.0f, thresholds)); // Automatic: 120 V
+    TEST_ASSERT_UINT32_WITHIN(200, peakOf(132.0f), thresholds.swell);
+    TEST_ASSERT_TRUE(learn(state, 127.0f, thresholds, 1.0f, 127));
+    TEST_ASSERT_UINT32_WITHIN(200, peakOf(114.3f), thresholds.dip);
+    TEST_ASSERT_UINT32_WITHIN(200, peakOf(139.7f), thresholds.swell);
+    TEST_ASSERT_TRUE(learn(state, 127.0f, thresholds));
+    TEST_ASSERT_EQUAL_UINT16(120, state.nominal);
+}
+
+void test_long_swell_to_another_nominal_is_reported(void) {
+    State state = readyState(120.0f); // A lost neutral: 120 V up to 215 V, then back
+    Thresholds thresholds;
+    uint64_t nowMs = 10000;
+    Event event;
+    onInterrupt(state, Kind::SWELL, nowMs, nowMs);
+    for (uint32_t i = 0; i < REFERENCE_WINDOWS * 3; i++) {
+        TEST_ASSERT_FALSE(onCycle(state, peakOf(215.0f), nowMs += CYCLE, event));
+        TEST_ASSERT_FALSE(onWindow(state, 215.0f, 0, NOMINAL_AUTOMATIC, thresholds));
+    }
+    bool isReported = false;
+    for (uint32_t i = 0; i < NORMAL_CYCLES; i++) isReported = onCycle(state, peakOf(120.0f), nowMs += CYCLE, event);
+    TEST_ASSERT_TRUE(isReported);
+    TEST_ASSERT_FLOAT_WITHIN(0.5f, 215.0f, event.voltage);
+    TEST_ASSERT_EQUAL_UINT16(120, state.nominal);
+}
+
+void test_nominal_changed_in_a_dip_learns_from_whole_windows(void) {
+    State state = readyState(127.0f);
+    Thresholds thresholds;
+    onInterrupt(state, Kind::DIP, 9990, 10000);
+    TEST_ASSERT_FALSE(onWindow(state, 127.0f, 0, 127, thresholds)); // No peak while the dip was open
+    TEST_ASSERT_TRUE(learn(state, 127.0f, thresholds, 1.0f, 127));
+    TEST_ASSERT_UINT32_WITHIN(200, peakOf(114.3f), thresholds.dip);
+}
+
+void test_changing_the_nominal_drops_reference_and_open_event(void) {
+    State state = readyState(120.0f);
+    Thresholds thresholds;
+    onInterrupt(state, Kind::SWELL, 10000, 10000);
+    TEST_ASSERT_FALSE(onWindow(state, 120.0f, 0, 230, thresholds)); // Does not fit the supply
+    TEST_ASSERT_FALSE(state.isOpen);
+    TEST_ASSERT_EQUAL_UINT16(0, state.nominal);
+}
+
+void test_110_volts_automatic_never_settles_and_set_does(void) {
+    State state;
+    Thresholds thresholds;
+    for (uint32_t i = 0; i < REFERENCE_WINDOWS * 3; i++) {
+        const float voltage = i % 2 ? 109.5f : 110.5f;
+        TEST_ASSERT_FALSE(onWindow(state, voltage, peakOf(voltage), NOMINAL_AUTOMATIC, thresholds));
+    }
+    bool isChanged = false;
+    for (uint32_t i = 0; i < REFERENCE_WINDOWS + 1; i++) { // The first one only takes the setting
+        const float voltage = i % 2 ? 109.5f : 110.5f;
+        isChanged = onWindow(state, voltage, peakOf(voltage), 110, thresholds);
+    }
+    TEST_ASSERT_TRUE(isChanged);
+    TEST_ASSERT_EQUAL_UINT16(110, state.nominal);
+}
+
+void test_low_120_volts_is_not_taken_for_100(void) {
+    State state = readyState(120.0f);
+    Thresholds thresholds;
+    TEST_ASSERT_FALSE(learn(state, 109.0f, thresholds));
+    TEST_ASSERT_EQUAL_UINT16(120, state.nominal);
+}
+
+void test_swell_of_a_supply_learned_while_low_is_dropped(void) {
+    State state = readyState(109.0f); // A 120 V supply, low at boot
+    TEST_ASSERT_EQUAL_UINT16(100, state.nominal);
+    Thresholds thresholds;
+    onInterrupt(state, Kind::SWELL, 10000, 10000);
+    learn(state, 120.0f, thresholds);
+    TEST_ASSERT_FALSE(state.isOpen);
+    TEST_ASSERT_TRUE(learn(state, 120.0f, thresholds));
+    TEST_ASSERT_EQUAL_UINT16(120, state.nominal);
+}
 
 void test_thresholds_are_90_and_110_percent_of_nominal(void) {
     State state;
@@ -87,24 +194,24 @@ void test_thresholds_are_90_and_110_percent_of_nominal(void) {
 void test_no_reference_before_enough_windows(void) {
     State state;
     Thresholds thresholds;
-    for (uint32_t i = 0; i < REFERENCE_WINDOWS - 1; i++) TEST_ASSERT_FALSE(onWindow(state, 230.0f, peakOf(230.0f), thresholds));
+    for (uint32_t i = 0; i < REFERENCE_WINDOWS - 1; i++) TEST_ASSERT_FALSE(onWindow(state, 230.0f, peakOf(230.0f), NOMINAL_AUTOMATIC, thresholds));
     TEST_ASSERT_EQUAL_UINT16(0, state.nominal);
-    TEST_ASSERT_TRUE(onWindow(state, 230.0f, peakOf(230.0f), thresholds));
+    TEST_ASSERT_TRUE(onWindow(state, 230.0f, peakOf(230.0f), NOMINAL_AUTOMATIC, thresholds));
 }
 
 void test_abnormal_window_restarts_the_reference(void) {
     State state;
     Thresholds thresholds;
-    for (uint32_t i = 0; i < REFERENCE_WINDOWS - 1; i++) onWindow(state, 230.0f, peakOf(230.0f), thresholds);
-    TEST_ASSERT_FALSE(onWindow(state, 180.0f, peakOf(180.0f), thresholds));
-    TEST_ASSERT_FALSE(onWindow(state, 230.0f, peakOf(230.0f), thresholds));
+    for (uint32_t i = 0; i < REFERENCE_WINDOWS - 1; i++) onWindow(state, 230.0f, peakOf(230.0f), NOMINAL_AUTOMATIC, thresholds);
+    TEST_ASSERT_FALSE(onWindow(state, 180.0f, peakOf(180.0f), NOMINAL_AUTOMATIC, thresholds));
+    TEST_ASSERT_FALSE(onWindow(state, 230.0f, peakOf(230.0f), NOMINAL_AUTOMATIC, thresholds));
     TEST_ASSERT_EQUAL_UINT16(0, state.nominal);
 }
 
 void test_no_voltage_never_makes_a_reference(void) {
     State state;
     Thresholds thresholds;
-    for (uint32_t i = 0; i < REFERENCE_WINDOWS * 3; i++) TEST_ASSERT_FALSE(onWindow(state, 0.0f, 0, thresholds));
+    for (uint32_t i = 0; i < REFERENCE_WINDOWS * 3; i++) TEST_ASSERT_FALSE(onWindow(state, 0.0f, 0, NOMINAL_AUTOMATIC, thresholds));
     TEST_ASSERT_EQUAL_UINT16(0, state.nominal);
 }
 
@@ -294,6 +401,16 @@ int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_nominal_is_the_closest);
     RUN_TEST(test_no_nominal_outside_its_limits);
+    RUN_TEST(test_nominal_set_by_hand);
+    RUN_TEST(test_valid_nominals);
+    RUN_TEST(test_nominal_in_use);
+    RUN_TEST(test_thresholds_follow_the_nominal_set);
+    RUN_TEST(test_long_swell_to_another_nominal_is_reported);
+    RUN_TEST(test_nominal_changed_in_a_dip_learns_from_whole_windows);
+    RUN_TEST(test_changing_the_nominal_drops_reference_and_open_event);
+    RUN_TEST(test_110_volts_automatic_never_settles_and_set_does);
+    RUN_TEST(test_low_120_volts_is_not_taken_for_100);
+    RUN_TEST(test_swell_of_a_supply_learned_while_low_is_dropped);
     RUN_TEST(test_thresholds_are_90_and_110_percent_of_nominal);
     RUN_TEST(test_no_reference_before_enough_windows);
     RUN_TEST(test_abnormal_window_restarts_the_reference);
