@@ -111,7 +111,8 @@
 #define DEFAULT_LCYCMODE_REGISTER 0b00111111 // 0x3F line cycle accumulation on all channels; read-with-reset OFF (see guardrail above)
 #define DEFAULT_PGA_REGISTER 0 // PGA gain 1
 #define DEFAULT_CONFIG_REGISTER 0b1010000100001100 // Bits 2, 3 (line accumulation for PF), 8 (CRC), 13:12=10b (ZX_EDGE: positive-going zero crossings only; does not affect linecyc), 15 (HPF enabled, COMM_LOCK disabled)
-#define DEFAULT_IRQENA_REGISTER 0b00001101001100000000000000 // ZXTO (bit 14, grid-loss detection), ZXV (bit 15, grid frequency), CYCEND (bit 18), Reset (bit 20, mandatory), CRC change (bit 21)
+#define DEFAULT_IRQENA_REGISTER 0b00001111011100000000000000 // ZXTO (bit 14, grid-loss detection), ZXV (bit 15, grid frequency), OV (bit 16, swells), CYCEND (bit 18), SAG (bit 19, dips), Reset (bit 20, mandatory), CRC change (bit 21)
+#define ADE7953_SAGCYC_VALUE 1 // In half line cycles, the shortest dip the chip can see
 #define MINIMUM_SAMPLE_TIME 200ULL // The settling time of the ADE7953 is 200 ms, so reading faster than this makes little sense
 #define MAXIMUM_SAMPLE_TIME 8000ULL // Must fit in ADE7953_MAX_LINECYC at 60 Hz too, where 1000 half line cycles last 8.3 s
 
