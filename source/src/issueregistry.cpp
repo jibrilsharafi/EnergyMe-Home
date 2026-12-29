@@ -15,6 +15,7 @@
 #include "influxdbclient.h"
 #include "led.h"
 #include "mqtt.h"
+#include "setupcheck.h"
 #include "utils.h"
 
 namespace IssueRegistry
@@ -360,8 +361,8 @@ namespace IssueRegistry
         }
         _updateInstance(IssueLogic::Code::CustomMqttConnectFailed, ISSUE_GLOBAL_SCOPE, customMqttDown, message);
 
-        // --- cloud_mqtt_disconnected
-        bool cloudEnabled = Mqtt::isCloudServicesEnabled();
+        // --- cloud_mqtt_disconnected (not before the setup is done: the cloud is held until then)
+        bool cloudEnabled = Mqtt::isCloudServicesEnabled() && SetupCheck::isSetupDone();
         IssueLogic::Evidence cloudEvidence = (!cloudEnabled || Mqtt::isConnected())
                                                  ? IssueLogic::Evidence::Good
                                                  : IssueLogic::Evidence::Bad;
@@ -552,16 +553,17 @@ namespace IssueRegistry
         }
         releaseMutex(&_registryMutex);
 
-        // On change only: setting a pattern again would restart its blink
-        if (fault != _faultShown) {
+        // On change only: setting a pattern again would restart its blink. A dropped write
+        // leaves the flag as it was, so the next tick retries it.
+        if (fault != _faultShown &&
+            (fault ? Led::setPattern(LedState::Layer::FAULT, LedPattern::BLINK_FAST, Led::Colors::RED)
+                   : Led::clearLayer(LedState::Layer::FAULT))) {
             _faultShown = fault;
-            if (fault) Led::setPattern(LedState::Layer::FAULT, LedPattern::BLINK_FAST, Led::Colors::RED);
-            else Led::clearLayer(LedState::Layer::FAULT);
         }
-        if (attention != _attentionShown) {
+        if (attention != _attentionShown &&
+            (attention ? Led::setPattern(LedState::Layer::ATTENTION, LedPattern::SOLID, Led::Colors::YELLOW)
+                       : Led::clearLayer(LedState::Layer::ATTENTION))) {
             _attentionShown = attention;
-            if (attention) Led::setPattern(LedState::Layer::ATTENTION, LedPattern::SOLID, Led::Colors::YELLOW);
-            else Led::clearLayer(LedState::Layer::ATTENTION);
         }
     }
 

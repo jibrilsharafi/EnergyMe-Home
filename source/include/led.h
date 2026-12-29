@@ -80,13 +80,14 @@ namespace Led {
     inline bool isBrightnessValid(uint8_t brightness) { return brightness <= LED_MAX_BRIGHTNESS_PERCENT; }
 
     // Writes one layer, replacing what it held. Never affects another layer.
+    // Returns false when the write was dropped (layer table busy).
     // seed is read by DISCO only.
-    void setPattern(LedState::Layer layer, LedPattern pattern, Color color, uint64_t durationMs = 0,
+    bool setPattern(LedState::Layer layer, LedPattern pattern, Color color, uint64_t durationMs = 0,
                     uint32_t seed = 0);
     void setPattern(LedPattern pattern, Color color, LedPriority priority = 1, uint64_t durationMs = 0);
 
     // Frees a layer, revealing the highest-priority layer still occupied.
-    void clearLayer(LedState::Layer layer);
+    bool clearLayer(LedState::Layer layer);
     void clearPattern(LedPriority priority);
 
     Snapshot getState();

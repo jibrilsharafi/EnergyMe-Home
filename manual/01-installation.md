@@ -204,13 +204,14 @@ Before turning the main breaker back ON:
 > **ⓘ NOTE: Boot sequence colours**  
 > During the first ~10 seconds the LED cycles through several colours in quick succession (yellow, orange, purple, and others). **This is entirely normal;** each colour marks a stage of the startup sequence. Do not act on any of them; wait until the LED settles.
 
-After boot, three outcomes are possible:
+After boot, these outcomes are possible:
 
 | LED behaviour | Meaning | Next step |
 | --- | --- | --- |
 | 🔵 Blue, fast blink | No Wi-Fi configured yet; the device's own setup network is up | Go to **[§4.1](02-setup.md#41-connect-to-the-devices-wi-fi-setup-network)** |
 | 🔵 Blue, slow pulse | Known Wi-Fi found but not yet connected (e.g. router still booting) | Wait up to 60 s; LED should settle to green |
 | 🟢 Green, slow gentle fade | Connected to home Wi-Fi, monitoring | Go to **[§4.3](02-setup.md#43-access-the-web-interface)** (skip [§4.1](02-setup.md#41-connect-to-the-devices-wi-fi-setup-network) and [§4.2](02-setup.md#42-configure-your-home-wi-fi)) |
+| 🔴 Red, fast blink | The measurement chip is not responding | Remove and restore power once. If the red comes back, contact support |
 
 > **ⓘ NOTE: A device that later loses its Wi-Fi behaves the same way**  
 > If an already-configured device can't reach your router (router replaced, password changed, moved out of range), after several failed attempts it raises its own setup network again, same blue fast blink. The difference: since this device already holds your data and settings, its setup pages require your admin login this time, not the open access a brand-new device gives. Log in and repeat [§4.1](02-setup.md#41-connect-to-the-devices-wi-fi-setup-network)-[§4.2](02-setup.md#42-configure-your-home-wi-fi) to give it new Wi-Fi credentials.

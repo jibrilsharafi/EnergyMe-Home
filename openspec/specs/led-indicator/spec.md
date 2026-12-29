@@ -27,13 +27,13 @@ Setting an indication SHALL affect only the addressed layer. It SHALL NOT evict,
 
 #### Scenario: Highest occupied layer is displayed
 
-- **WHEN** the `status` layer holds solid green and the `network` layer holds pulsing blue
+- **WHEN** the `status` layer holds breathing green and the `network` layer holds pulsing blue
 - **THEN** the LED shows pulsing blue
 
 #### Scenario: A lower layer keeps its indication while overridden
 
-- **WHEN** the `status` layer holds solid green, the `critical` layer is then set to fast-blinking red, and the `critical` layer is later released
-- **THEN** the LED shows fast-blinking red while `critical` is occupied, and returns to solid green on release, without the owner of `status` re-asserting it
+- **WHEN** the `status` layer holds breathing green, the `critical` layer is then set to fast-blinking red, and the `critical` layer is later released
+- **THEN** the LED shows fast-blinking red while `critical` is occupied, and returns to breathing green on release, without the owner of `status` re-asserting it
 
 #### Scenario: A lower-priority indication is never dropped or deferred
 
@@ -53,13 +53,13 @@ Releasing an unoccupied layer SHALL be a no-op. When no layer is occupied, the L
 
 #### Scenario: Release reveals the layer below
 
-- **WHEN** `status` holds solid green, `network` holds pulsing blue, and `network` is released
-- **THEN** the LED shows solid green
+- **WHEN** `status` holds breathing green, `network` holds pulsing blue, and `network` is released
+- **THEN** the LED shows breathing green
 
 #### Scenario: Duration expiry releases the layer
 
-- **WHEN** the `alert` layer is set to fast-blinking green for 2000 ms while `status` holds solid green
-- **THEN** the LED shows fast-blinking green for 2000 ms and then solid green
+- **WHEN** the `alert` layer is set to fast-blinking green for 2000 ms while `status` holds breathing green
+- **THEN** the LED shows fast-blinking green for 2000 ms and then breathing green
 
 #### Scenario: Duration is measured from when the indication was set
 
@@ -158,7 +158,7 @@ An indication on the `critical`, `fault` or `alert` layer SHALL be rendered at n
 
 #### Scenario: The floor does not leak to other layers
 
-- **WHEN** brightness is 0 and a `status` or `user` indication is displayed
+- **WHEN** brightness is 0 and a `status`, `attention` or `user` indication is displayed
 - **THEN** the LED is dark
 
 #### Scenario: Brightness out of range is rejected
@@ -240,13 +240,13 @@ For `pattern` of `disco`, `duration_ms` SHALL default to 15000 ms when absent or
 
 The device SHALL expose `DELETE /api/v1/led/color`, which releases the `user` layer.
 
-The `user` layer SHALL sit above `status` and below every other layer, so any event-carrying indication overrides it while active and the user colour reappears when that layer is released.
+The `user` layer SHALL sit above `status` and `attention` and below every other layer, so any event-carrying indication overrides it while active and the user colour reappears when that layer is released.
 
 The `user` layer SHALL NOT be persisted across reboots.
 
 #### Scenario: Setting a user colour on a healthy device
 
-- **WHEN** `PUT /api/v1/led/color` is called with `{"red": 255, "green": 0, "blue": 255}` while the device is healthy and the `status` layer holds solid green
+- **WHEN** `PUT /api/v1/led/color` is called with `{"red": 255, "green": 0, "blue": 255}` while the device is healthy and the `status` layer holds breathing green
 - **THEN** the LED shows solid magenta and `GET /api/v1/led` reports layer `user`
 
 #### Scenario: Suppressing the ambient indication

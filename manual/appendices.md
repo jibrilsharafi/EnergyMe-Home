@@ -251,7 +251,7 @@ The LED on the front of the device communicates the system state at a glance.
 | --- | --- | --- | --- |
 | 🟡 Yellow, solid | Needs attention | The device is working, but there is something to fix: the cloud has been unreachable for over an hour (energy data is kept on the device and sent later), a channel has the wrong polarity, or the temperature is too high | Open the **issues badge** in the web interface to see which one. Acknowledging the issue turns the LED back to green |
 | 🔴 Red, fast blink | Not measuring | The measurement chip is not responding or keeps failing | Remove and restore power once. If the red comes back, contact support |
-| 🟣 Purple, solid | Safe mode | Crash protection triggered; device is still monitoring and fully reachable via the web interface | Go to **Logs** in the top menu to investigate; the device will recover automatically |
+| 🟣 Purple, solid | Safe mode | Crash protection triggered; device is fully reachable via the web interface and normally keeps monitoring | Go to **Logs** in the top menu to investigate; the device will recover automatically |
 
 ### Button feedback (while the button is held; see [Appendix D](#appendix-d-user-button-reference))
 
