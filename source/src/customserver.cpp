@@ -24,6 +24,9 @@
 // Does not compile if utils/patch_libraries.py did not patch ESPAsyncWebServer.
 static_assert(RequestBudget::MAX_BYTES > 0, "ESPAsyncWebServer is not patched");
 
+// The file ESP32-targz is extracting. It stays open when the extraction fails, and makes the next one fail too.
+extern fs::File untarredFile;
+
 namespace CustomServer
 {
     static TaskHeartbeat _healthCheckHeartbeat;
@@ -71,6 +74,11 @@ namespace CustomServer
     // Only touched from the AsyncTCP task.
     static AsyncWebServerRequest *_otaOwner = nullptr;
     static bool _otaFinalized = false;
+
+    // Same for the upload being written to LittleFS: a file, or either restore. One at a time.
+    static AsyncWebServerRequest *_fileUploadOwner = nullptr;
+    static File _fileUpload;
+    static String _fileUploadPath;
 
     // API request synchronization
     static SemaphoreHandle_t _apiMutex = NULL;
@@ -151,10 +159,15 @@ namespace CustomServer
     static bool _fetchGitHubReleaseInfo(JsonDocument &doc);
     static void _serveFirmwareStatusEndpoint();
     static void _handleOtaUploadComplete(AsyncWebServerRequest *request);
+    static void _restartIntoNewFirmware();
     static void _handleOtaUploadData(AsyncWebServerRequest *request, const String& filename, 
                                    size_t index, uint8_t *data, size_t len, bool final);
     
-    // File upload handler
+    // Uploads written to LittleFS
+    static bool _beginFileUpload(AsyncWebServerRequest *request, const String &path);
+    static bool _writeFileUpload(AsyncWebServerRequest *request, const uint8_t *data, size_t len);
+    static void _finishFileUpload();
+    static void _abortFileUpload();
     static void _handleFileUploadData(AsyncWebServerRequest *request, const String& filename,
                                     size_t index, uint8_t *data, size_t len, bool final);
 
@@ -1631,19 +1644,25 @@ namespace CustomServer
             doc["md5"] = Update.md5String();
             _sendJsonResponse(request, doc);
             
-            LOG_INFO("OTA update completed successfully");
-            LOG_DEBUG("New firmware MD5: %s", Update.md5String().c_str());
-            // Distinct from the MQTT/cloud OTA success log: local uploads have no
-            // cryptographic signature check (see ota-firmware-signature-verification spec)
-            LOG_WARNING("Firmware installed via local web upload - not cryptographically verified");
-
-            // Fresh image in the partition - give it its own rollback chance,
-            // independent of whatever the previous firmware already consumed
-            BootRecovery::setAutoRollbackBlocked(false);
-
-            Led::blinkGreenFast(Led::PRIO_CRITICAL, 3000ULL);
-            setRestartSystem("Restart needed after firmware update");
+            _restartIntoNewFirmware();
         }
+    }
+
+    // The new image is in place and will be the next to boot
+    static void _restartIntoNewFirmware()
+    {
+        LOG_INFO("OTA update completed successfully");
+        LOG_DEBUG("New firmware MD5: %s", Update.md5String().c_str());
+        // Distinct from the MQTT/cloud OTA success log: local uploads have no
+        // cryptographic signature check (see ota-firmware-signature-verification spec)
+        LOG_WARNING("Firmware installed via local web upload - not cryptographically verified");
+
+        // Fresh image in the partition - give it its own rollback chance,
+        // independent of whatever the previous firmware already consumed
+        BootRecovery::setAutoRollbackBlocked(false);
+
+        Led::blinkGreenFast(Led::PRIO_CRITICAL, 3000ULL);
+        setRestartSystem("Restart needed after firmware update");
     }
 
     // Upload and body callbacks run DURING body parsing - WebRequest.cpp calls
@@ -1658,16 +1677,23 @@ namespace CustomServer
     //
     // So the upload routes must check for themselves, on the first chunk, before anything is
     // written. Returns true when the caller should stop; the response is already set, and
-    // _handleOtaUploadComplete/_handleFileUploadData bail on request->getResponse().
+    // the later chunks are ignored because the request never became the owner of an upload.
     static bool _rejectUploadIfNotPermitted(AsyncWebServerRequest *request)
     {
+        uint32_t address = AuthLockoutMiddleware::sourceAddress(request);
+        if (address == 0)
+        {
+            _sendErrorResponse(request, HTTP_CODE_BAD_REQUEST, "Connection closed");
+            return true;
+        }
+
         // Throttle before authenticating. This runs during body parsing, ahead of the lockout
         // middleware, so without this an attacker could move password guessing to the upload
         // routes and never be slowed: every attempt would run a full digest check here, and a
         // correct guess would reach Update.begin() before the middleware's 429 could mask it.
         // For the same reason a failure is counted here, not left to the middleware.
         uint32_t retryAfterSeconds = 0;
-        if (authLockout.isSourceLocked(request, retryAfterSeconds))
+        if (authLockout.isSourceLocked(address, retryAfterSeconds))
         {
             LOG_WARNING("Refused an upload from a locked-out source before authenticating");
             AsyncWebServerResponse *response = request->beginResponse(HTTP_CODE_TOO_MANY_REQUESTS, "application/json",
@@ -1683,8 +1709,8 @@ namespace CustomServer
         if (!passwordReadable || !request->authenticate(WEBSERVER_DEFAULT_USERNAME, storedPassword, WEBSERVER_REALM))
         {
             LOG_WARNING("Refused an unauthenticated upload from %s before any data was written",
-                        request->client()->remoteIP().toString().c_str());
-            authLockout.countFailure(request);
+                        IPAddress(address).toString().c_str());
+            authLockout.countFailure(request, address);
             request->requestAuthentication(AsyncAuthType::AUTH_DIGEST, WEBSERVER_REALM, "The password is incorrect. Please try again.");
             return true;
         }
@@ -1701,13 +1727,18 @@ namespace CustomServer
         return false;
     }
 
-    // The owner's connection closed. After a completed upload the completion handler has
-    // already let go; anything else is a transfer that died half way.
+    // The owner's connection closed before the completion handler let go: either the transfer died
+    // half way, or the image was already in place and AuthLockoutMiddleware, left without a client
+    // address, stopped the request before that handler.
     static void _releaseOtaOwner(AsyncWebServerRequest *request)
     {
         if (request != _otaOwner) return;
         _otaOwner = nullptr;
-        if (_otaFinalized) return;
+        if (_otaFinalized) {
+            _stopOtaTimeoutTask();
+            _restartIntoNewFirmware();
+            return;
+        }
         LOG_WARNING("Firmware upload connection closed before completion - aborting the update");
         _abortOtaUpload();
     }
@@ -1951,19 +1982,67 @@ namespace CustomServer
         return success;
     }
 
+    // Starts writing the request's upload to path. On false the response is already set.
+    static bool _beginFileUpload(AsyncWebServerRequest *request, const String &path)
+    {
+        if (_fileUploadOwner != nullptr) {
+            LOG_WARNING("Refused an upload to %s while another one is in progress", path.c_str());
+            _sendErrorResponse(request, HTTP_CODE_CONFLICT, "Another upload is in progress");
+            return false;
+        }
+
+        _fileUpload = LittleFS.open(path, FILE_WRITE);
+        if (!_fileUpload) {
+            LOG_ERROR("Failed to create file for upload: %s", path.c_str());
+            _sendErrorResponse(request, HTTP_CODE_INTERNAL_SERVER_ERROR, "Failed to create file");
+            return false;
+        }
+
+        _fileUploadPath = path;
+        _fileUploadOwner = request;
+        request->onDisconnect([request]() {
+            if (request != _fileUploadOwner) return;
+            LOG_WARNING("Upload connection closed before completion - removing %s", _fileUploadPath.c_str());
+            _abortFileUpload();
+        });
+        return true;
+    }
+
+    // False when the chunk is not from the upload in progress (refused on its first chunk, or already
+    // failed), or could not be written. Either way the response is already set.
+    static bool _writeFileUpload(AsyncWebServerRequest *request, const uint8_t *data, size_t len)
+    {
+        if (request != _fileUploadOwner) return false;
+        if (len == 0 || _fileUpload.write(data, len) == len) return true;
+
+        LOG_ERROR("Failed to write upload chunk to %s", _fileUploadPath.c_str());
+        _abortFileUpload();
+        _sendErrorResponse(request, HTTP_CODE_INTERNAL_SERVER_ERROR, "Failed to write file data");
+        return false;
+    }
+
+    static void _finishFileUpload()
+    {
+        _fileUpload.close();
+        _fileUploadOwner = nullptr;
+    }
+
+    static void _abortFileUpload()
+    {
+        _finishFileUpload();
+        LittleFS.remove(_fileUploadPath);
+    }
+
     static void _handleFileUploadData(AsyncWebServerRequest *request, const String& filename, 
                                     size_t index, uint8_t *data, size_t len, bool final)
     {
-        static File uploadFile;
-        static String targetPath;
-
         if (!index) {
             // Before any file is opened or truncated. See _rejectUploadIfNotPermitted().
             if (_rejectUploadIfNotPermitted(request)) return;
 
             // First chunk - extract path from URL and create file
             String url = request->url();
-            targetPath = url.substring(url.indexOf("/api/v1/files/") + 14); // Remove "/api/v1/files/" prefix
+            String targetPath = url.substring(url.indexOf("/api/v1/files/") + 14); // Remove "/api/v1/files/" prefix
             
             if (targetPath.length() == 0) {
                 _sendErrorResponse(request, HTTP_CODE_BAD_REQUEST, "File path cannot be empty");
@@ -1989,38 +2068,16 @@ namespace CustomServer
                 return;
             }
             
-            // Create file for writing
-            uploadFile = LittleFS.open(targetPath, FILE_WRITE);
-            if (!uploadFile) {
-                LOG_ERROR("Failed to create file for upload: %s", targetPath.c_str());
-                _sendErrorResponse(request, HTTP_CODE_INTERNAL_SERVER_ERROR, "Failed to create file");
-                return;
-            }
+            if (!_beginFileUpload(request, targetPath)) return;
         }
-        
-        // Write data chunk
-        if (len && uploadFile) {
-            size_t written = uploadFile.write(data, len);
 
-            if (written != len) {
-                LOG_ERROR("Failed to write data chunk at index %zu", index);
-                uploadFile.close();
-                LittleFS.remove(targetPath); // Clean up partial file
-                _sendErrorResponse(request, HTTP_CODE_INTERNAL_SERVER_ERROR, "Failed to write file data");
-                return;
-            }
-        }
-        
+        if (!_writeFileUpload(request, data, len)) return;
+
         // Final chunk - complete the upload
         if (final) {
-            if (uploadFile) {
-                uploadFile.close();
-                LOG_INFO("File upload completed successfully: %s (%zu bytes)", targetPath.c_str(), index + len);
-                _sendSuccessResponse(request, "File uploaded successfully");
-            } else {
-                LOG_ERROR("File upload failed: file handle not available");
-                _sendErrorResponse(request, HTTP_CODE_INTERNAL_SERVER_ERROR, "File upload failed");
-            }
+            _finishFileUpload();
+            LOG_INFO("File upload completed successfully: %s (%zu bytes)", _fileUploadPath.c_str(), index + len);
+            _sendSuccessResponse(request, "File uploaded successfully");
         }
     }
 
@@ -4914,74 +4971,31 @@ namespace CustomServer
             [](AsyncWebServerRequest *request, const String& filename,
                size_t index, uint8_t *data, size_t len, bool final) {
 
-                static File restoreFile;
-                static String tempPath = "/restore/nvs_restore_upload.json";
-                static bool isValid = true;
-                static bool restoreInProgress = false;
+                const char *tempPath = "/restore/nvs_restore_upload.json";
 
                 if (!index) {
                     // Before any file is opened. See _rejectUploadIfNotPermitted().
                     if (_rejectUploadIfNotPermitted(request)) return;
 
-                    // First chunk - check if restore already in progress
-                    if (restoreInProgress) {
-                        LOG_WARNING("Configuration restore already in progress, rejecting new request");
-                        _sendErrorResponse(request, HTTP_CODE_CONFLICT,
-                            "Restore already in progress. Please wait for current restore to complete.");
-                        return;
-                    }
-                    restoreInProgress = true;
-
-                    // First chunk - create restore directory and file
-                    LOG_INFO("Starting configuration restore upload");
-
                     if (!LittleFS.exists("/restore")) {
                         LittleFS.mkdir("/restore");
                     }
 
-                    // Remove old temp file if exists
-                    if (LittleFS.exists(tempPath)) {
-                        LittleFS.remove(tempPath);
-                    }
-
-                    restoreFile = LittleFS.open(tempPath, FILE_WRITE);
-                    if (!restoreFile) {
-                        LOG_ERROR("Failed to create temp restore file");
-                        isValid = false;
-                        restoreInProgress = false;
-                        _sendErrorResponse(request, HTTP_CODE_INTERNAL_SERVER_ERROR,
-                            "Failed to create restore file");
-                        return;
-                    }
-                    isValid = true;
+                    if (!_beginFileUpload(request, tempPath)) return;
+                    LOG_INFO("Starting configuration restore upload");
                 }
 
-                // Write chunk
-                if (len && isValid && restoreFile) {
-                    size_t written = restoreFile.write(data, len);
-                    if (written != len) {
-                        LOG_ERROR("Failed to write restore file chunk");
-                        isValid = false;
-                        restoreFile.close();
-                        LittleFS.remove(tempPath);
-                        restoreInProgress = false;
-                        _sendErrorResponse(request, HTTP_CODE_INTERNAL_SERVER_ERROR,
-                            "Failed to write restore data");
-                        return;
-                    }
-                }
+                if (!_writeFileUpload(request, data, len)) return;
 
                 // Final chunk - validate and process JSON
-                if (final && isValid && restoreFile) {
-                    restoreInProgress = false;
-                    restoreFile.close();
+                if (final) {
+                    _finishFileUpload();
                     LOG_DEBUG("Backup file upload complete, validating...");
 
                     // Parse and validate JSON
                     File uploadedFile = LittleFS.open(tempPath, FILE_READ);
                     if (!uploadedFile) {
                         LOG_ERROR("Failed to read uploaded restore file");
-                        isValid = false;
                         LittleFS.remove(tempPath);
                         _sendErrorResponse(request, HTTP_CODE_INTERNAL_SERVER_ERROR,
                             "Failed to read restore file");
@@ -5130,73 +5144,31 @@ namespace CustomServer
             [](AsyncWebServerRequest *request, const String& filename,
                size_t index, uint8_t *data, size_t len, bool final) {
 
-                static File restoreFile;
-                static String tempPath = "/restore/filesystem_restore.tar";
-                static bool isValid = true;
-                static bool restoreInProgress = false;
+                const char *tempPath = "/restore/filesystem_restore.tar";
 
                 if (!index) {
                     // Before any file is opened. See _rejectUploadIfNotPermitted().
                     if (_rejectUploadIfNotPermitted(request)) return;
 
-                    // First chunk - check if restore already in progress
-                    if (restoreInProgress) {
-                        LOG_WARNING("Filesystem restore already in progress, rejecting new request");
-                        _sendErrorResponse(request, HTTP_CODE_CONFLICT,
-                            "Restore already in progress. Please wait for current restore to complete.");
-                        return;
-                    }
-                    restoreInProgress = true;
-
-                    // First chunk - create restore directory and file
-                    LOG_INFO("Starting filesystem restore upload: %s", filename.c_str());
-
                     if (!LittleFS.exists("/restore")) {
                         LittleFS.mkdir("/restore");
                     }
 
-                    // Remove old temp file if exists
-                    if (LittleFS.exists(tempPath)) {
-                        LittleFS.remove(tempPath);
-                    }
-
-                    restoreFile = LittleFS.open(tempPath, FILE_WRITE);
-                    if (!restoreFile) {
-                        LOG_ERROR("Failed to create temp restore file");
-                        isValid = false;
-                        restoreInProgress = false;
-                        _sendErrorResponse(request, HTTP_CODE_INTERNAL_SERVER_ERROR,
-                            "Failed to create restore file");
-                        return;
-                    }
-                    isValid = true;
+                    if (!_beginFileUpload(request, tempPath)) return;
+                    LOG_INFO("Starting filesystem restore upload: %s", filename.c_str());
                 }
 
-                // Write chunk
-                if (len && isValid && restoreFile) {
-                    size_t written = restoreFile.write(data, len);
-                    if (written != len) {
-                        LOG_ERROR("Failed to write restore file chunk");
-                        isValid = false;
-                        restoreFile.close();
-                        LittleFS.remove(tempPath);
-                        restoreInProgress = false;
-                        _sendErrorResponse(request, HTTP_CODE_INTERNAL_SERVER_ERROR,
-                            "Failed to write restore data");
-                        return;
-                    }
-                }
+                if (!_writeFileUpload(request, data, len)) return;
 
                 // Final chunk - extract TAR to filesystem
-                if (final && isValid && restoreFile) {
-                    restoreInProgress = false;
-                    restoreFile.close();
+                if (final) {
+                    _finishFileUpload();
                     LOG_DEBUG("TAR file upload complete, extracting...");
 
                     bool extractSuccess = false;
 
                     TarUnpacker *tarUnpacker = new TarUnpacker();
-                    tarUnpacker->haltOnError(true);
+                    tarUnpacker->haltOnError(false);  // true loops forever on a broken archive, until the watchdog resets
                     tarUnpacker->setTarVerify(true);
 
                     // Feed watchdog on each file extracted to prevent HTTP timeout during long extraction
@@ -5206,11 +5178,12 @@ namespace CustomServer
                     });
 
                     // Extract: sourceFS, sourcePath, destFS, destPath
-                    if (tarUnpacker->tarExpander(LittleFS, tempPath.c_str(), LittleFS, "/")) {
+                    if (tarUnpacker->tarExpander(LittleFS, tempPath, LittleFS, "/")) {
                         LOG_INFO("Filesystem restore extraction successful");
                         extractSuccess = true;
                     } else {
                         LOG_ERROR("TAR extraction failed with error code: %d", tarUnpacker->tarGzGetError());
+                        untarredFile.close();
                     }
 
                     delete tarUnpacker;

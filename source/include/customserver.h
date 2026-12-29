@@ -193,10 +193,8 @@ private:
 class AuthLockoutMiddleware : public AsyncMiddleware {
 public:
     void run(AsyncWebServerRequest *request, ArMiddlewareNext next) override {
-        AsyncClient *client = request->client();
-        if (client == nullptr) { next(); return; }
-
-        uint32_t address = (uint32_t)client->remoteIP();
+        uint32_t address = sourceAddress(request);
+        if (address == 0) return;  // connection gone, see sourceAddress()
         uint64_t nowMs = _clock ? _clock() : 0;
 
         uint32_t retryAfterSeconds = 0;
@@ -220,7 +218,7 @@ public:
             // loads. Only a rejection of credentials that were actually supplied is a failed
             // login - and an attacker must supply credentials to test a password, so nothing
             // defensive is given up. Credential-less flooding is the rate limiter's job.
-            countFailure(request);
+            countFailure(request, address);
             return;
         }
 
@@ -243,6 +241,14 @@ public:
         AuthLockout::init(_table);
     }
 
+    // The client's address, 0 once its connection is gone. A client can close right after sending a
+    // password guess, and the address disappears while the request is still being handled. So read it
+    // once, before checking the password, and refuse 0: such a guess could not be counted.
+    static uint32_t sourceAddress(AsyncWebServerRequest *request) {
+        AsyncClient *client = request->client();
+        return client == nullptr ? 0 : (uint32_t)client->remoteIP();
+    }
+
     // For handlers that run BEFORE the middleware chain. Upload and body callbacks fire during
     // body parsing, so this middleware has not gated the request yet - which means an upload
     // handler that does its own auth (as the OTA and restore routes must, since middleware auth
@@ -250,24 +256,21 @@ public:
     // attempt regardless of lock state, and a correct guess would reach Update.begin() before
     // the masking 429. Those handlers call this first to apply the same throttle at the point
     // where they authenticate. True when the source is locked; retryAfterSeconds is then set.
-    bool isSourceLocked(AsyncWebServerRequest *request, uint32_t &retryAfterSeconds) {
-        AsyncClient *client = request->client();
-        if (client == nullptr) { retryAfterSeconds = 0; return false; }
-        return AuthLockout::isLocked(_table, (uint32_t)client->remoteIP(), _clock ? _clock() : 0, retryAfterSeconds);
+    bool isSourceLocked(uint32_t address, uint32_t &retryAfterSeconds) {
+        return AuthLockout::isLocked(_table, address, _clock ? _clock() : 0, retryAfterSeconds);
     }
 
     // Counts a rejected login once per request, if credentials were supplied. Those same handlers call
     // it as soon as they reject one: a request refused for its size, or closed early, never reaches run().
-    void countFailure(AsyncWebServerRequest *request) {
-        AsyncClient *client = request->client();
-        if (client == nullptr || !request->hasHeader("Authorization") || request->hasAttribute(COUNTED_ATTRIBUTE)) return;
+    void countFailure(AsyncWebServerRequest *request, uint32_t address) {
+        if (!request->hasHeader("Authorization") || request->hasAttribute(COUNTED_ATTRIBUTE)) return;
         request->setAttribute(COUNTED_ATTRIBUTE, true);
-        if (AuthLockout::recordFailure(_table, (uint32_t)client->remoteIP(), _clock ? _clock() : 0)) {
+        if (AuthLockout::recordFailure(_table, address, _clock ? _clock() : 0)) {
             // Log and count once, on the failure that crosses the threshold - so a
             // sustained attack is visible in the log and, via the counter, surfaces as a
             // device issue the owner (and the cloud shadow) can see.
             statistics.webServerAuthLockouts++;
-            LOG_WARNING("Locked out %s after repeated failed logins", client->remoteIP().toString().c_str());
+            LOG_WARNING("Locked out %s after repeated failed logins", IPAddress(address).toString().c_str());
         }
     }
 
