@@ -32,6 +32,8 @@ Static analysis: `pio check -e esp32s3-dev` (cppcheck + clangtidy).
 
 **Never bump the platform version** (`pioarduino 55.03.32` = Arduino Core 3.3.2 / ESP-IDF v5.5.1). v5.5.4 loses ~50 KB of internal heap and silently breaks networking under load (no crash, just unreachable). Don't change `[common]` platform / memory / flash settings - the `qio_qspi` PSRAM + `qio` flash combo is the only one that works on this SoC.
 
+**Don't use or propose `custom_sdkconfig`** (pioarduino rebuilding the Arduino core with other ESP-IDF options). It was tried several times on this project and never worked: hard to get to build, minutes added to every build here and in CI, and a core that nobody else runs. If an option of the prebuilt core is wrong, work around it in the firmware or choose another platform version (see `openspec/changes/archive/2026-08-12-revert-platform-pin/design.md`).
+
 ## Hardware profile
 
 `src/hardware_profile.cpp::PCB_PROFILES[]` - first entry is "latest" and the ultimate fallback. Selection: NVS `factory_ns::pcb_revision` -> matching entry. Missing/malformed -> community mode (`globalCommunityMode = true`), falls back to `PCB_PROFILES[0]`.
