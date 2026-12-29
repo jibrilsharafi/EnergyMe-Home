@@ -21,6 +21,9 @@
 #include "nvs_flash.h"
 #include <esp_random.h>
 
+// Does not compile if utils/patch_libraries.py did not patch ESPAsyncWebServer.
+static_assert(RequestBudget::MAX_BYTES > 0, "ESPAsyncWebServer is not patched");
+
 namespace CustomServer
 {
     static TaskHeartbeat _healthCheckHeartbeat;
@@ -2774,10 +2777,12 @@ namespace CustomServer
         openCredentialsHandler->setFilter(_isProvisioningOrigin);
         openCredentialsHandler->skipServerMiddlewares();
         openCredentialsHandler->addMiddleware(&rateLimit);
+        openCredentialsHandler->setMaxContentLength(HTTP_MAX_CONTENT_LENGTH_WIFI_CREDENTIALS);
         server.addHandler(openCredentialsHandler);
 
         AsyncCallbackJsonWebHandler *wifiCredentialsHandler =
             new AsyncCallbackJsonWebHandler("/api/v1/network/wifi/credentials", credentialsCallback);
+        wifiCredentialsHandler->setMaxContentLength(HTTP_MAX_CONTENT_LENGTH_WIFI_CREDENTIALS);
         server.addHandler(wifiCredentialsHandler);
 
         // Get network configuration (static IP)

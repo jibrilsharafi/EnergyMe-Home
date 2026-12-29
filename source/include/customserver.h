@@ -111,6 +111,7 @@
 #define HTTP_MAX_CONTENT_LENGTH_INJECT_COMMAND (8 * 1024) // Dev inject harness: gateway args (e.g. a Broadlink IR packet) exceed 512 B
 #define HTTP_MAX_CONTENT_LENGTH_PASSWORD 256
 #define HTTP_MAX_CONTENT_LENGTH_NETWORK 256
+#define HTTP_MAX_CONTENT_LENGTH_WIFI_CREDENTIALS 1024 // Open during provisioning: enforced before the JSON is parsed
 #define HTTP_MAX_CONTENT_LENGTH_ISSUES_ACK 128
 #define HTTP_MAX_CONTENT_LENGTH_NVS_ENTRY 8192 // Large enough for a cert/key PEM value
 

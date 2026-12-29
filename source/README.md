@@ -235,6 +235,9 @@ FC03/FC04 function codes, register mapping for system info and measurements.
 **Authentication:**
 HTTP Digest Authentication (RFC 7616) via ESPAsyncWebServer. Password stored in NVS, with length validation. Failed logins are rate-limited per IP. Local network only.
 
+**Request limits:**
+A request line plus headers over 4 KB, or more than 64 headers and parameters, is refused with `431`. Form fields count too and are refused with `413`.
+
 **Default Credentials:**  
 Username: `admin` | Password: `energyme`
 
