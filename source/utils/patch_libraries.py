@@ -6,7 +6,9 @@
   patch counts them with lib/request_budget.
 - AsyncTCP keeps using a client after its data callback closed the connection and so deleted it. Any
   request the server aborts while reading it could crash the device.
-  Fixed upstream by a rewrite in 3.6.0: drop the patch when moving to it.
+  Fixed upstream by a rewrite in 3.6.0: drop that part when moving to it.
+- AsyncTCP also queues the received frames as they are. Over Ethernet they are in internal RAM, and a few
+  connections sending together could fill it. The patch queues a copy in PSRAM.
 
 A patch that does not match the library exactly fails the build, so a new library version needs a new
 patch: `diff -ru a b` between two copies of its src/.
