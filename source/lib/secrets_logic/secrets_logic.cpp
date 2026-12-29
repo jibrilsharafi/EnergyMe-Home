@@ -161,9 +161,10 @@ Decision decide(const GatewayLogic::ResolveContext &context, const char *arg, co
         d.reasonDetail = placeholders >= PLACEHOLDERS_MAX ? "At most 8 secret placeholders per request" : "Invalid secret name";
         return d;
     }
-    if (context.module != GatewayLogic::Module::HTTP && context.module != GatewayLogic::Module::HTTPS) {
+    // mqtt expands them only in the CONNECT credentials.
+    if (context.module != GatewayLogic::Module::HTTP && context.module != GatewayLogic::Module::HTTPS && context.module != GatewayLogic::Module::MQTT) {
         d.reasonCode = "SECRET_MODULE_NOT_ALLOWED";
-        d.reasonDetail = "Secrets expand only into http and https requests";
+        d.reasonDetail = "Secrets expand only into http, https and mqtt requests";
         return d;
     }
     int slot = -1;

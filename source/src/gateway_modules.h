@@ -16,8 +16,9 @@ namespace GatewayExec
         uint8_t octets[4];
         uint32_t deadline;
         uint32_t start;
-        const uint8_t* wire; // http(s): the whole request; tcp/udp: the payload
+        const uint8_t* wire; // http(s): the whole request; tcp/udp: the payload; mqtt: both packets
         size_t wireLength;
+        size_t connectLength; // mqtt: the CONNECT packet at the start of `wire`, the PUBLISH follows
         uint8_t pin[GatewayLogic::DIGEST_BYTES]; // https
         // ARP compare to run after connect, before the first byte.
         bool checkMac;
@@ -41,6 +42,7 @@ namespace GatewayExec
     void runModbus(const Prepared& prepared, Result& result);
     void runTcp(const Prepared& prepared, Result& result);
     void runUdp(const Prepared& prepared, Result& result);
+    void runMqtt(const Prepared& prepared, Result& result);
 
     inline uint32_t elapsedSince(uint32_t start) { return millis() - start; }
     inline bool beforeDeadline(uint32_t deadline) { return (int32_t)(deadline - millis()) > 0; }

@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "gateway_logic.h"
+#include "gateway_mqtt.h"
 
 namespace GatewayLogic {
 
@@ -18,7 +19,7 @@ struct ModuleName {
 };
 
 constexpr ModuleName MODULES[] = {
-    {"http", Module::HTTP}, {"https", Module::HTTPS}, {"modbus_tcp", Module::MODBUS_TCP}, {"tcp", Module::TCP}, {"udp", Module::UDP},
+    {"http", Module::HTTP}, {"https", Module::HTTPS}, {"modbus_tcp", Module::MODBUS_TCP}, {"tcp", Module::TCP}, {"udp", Module::UDP}, {"mqtt", Module::MQTT},
 };
 
 constexpr const char *TABLE_NAMES[] = {"co", "di", "ir", "hr"};
@@ -126,7 +127,14 @@ bool isValidAllowPath(const char *path, size_t length) {
     return star == nullptr || star == buffer + length - 1;
 }
 
-bool slotMatchesPath(const uint8_t *slot, const char *path, size_t pathLength) {
+// Allow topics: a publishable topic, `*` only as the last byte (`*` is not an MQTT wildcard, so it is safe as ours).
+bool isValidAllowTopic(const char *topic, size_t length) {
+    const char *star = strchr(topic, '*');
+    return isValidMqttTopic(topic) && (star == nullptr || star == topic + length - 1);
+}
+
+// Exact, or a prefix when the slot ends with `*`.
+bool slotMatches(const uint8_t *slot, const char *path, size_t pathLength) {
     size_t length = slotLength(slot);
     if (length > 0 && slot[length - 1] == '*') {
         return pathLength >= length - 1 && memcmp(slot, path, length - 1) == 0;
@@ -253,7 +261,7 @@ const char *validateGrant(const GrantInput &input, GrantEntry *out) {
     if (!parseIpv4(input.ip, entry.ip) || !isPrivateIpv4(entry.ip)) return "ip must be a private IPv4 literal";
     if (!isValidPort(input.port)) return "port must be 1-65535";
     entry.port = static_cast<uint16_t>(input.port);
-    if (!parseModule(input.module, &entry.module)) return "module must be http, https, modbus_tcp, tcp or udp";
+    if (!parseModule(input.module, &entry.module)) return "module must be http, https, modbus_tcp, tcp, udp or mqtt";
     if (input.kind != nullptr && strcmp(input.kind, "write") != 0) return "kind must be write (entries are write grants only)";
     if (input.mac != nullptr) return "mac is not part of a grant; send it with the request";
     if (input.allow == nullptr || input.allowCount < 1 || input.allowCount > GRANT_ALLOW_MAX) return "allow must hold 1-4 strings";
@@ -280,6 +288,8 @@ const char *validateGrant(const GrantInput &input, GrantEntry *out) {
         if (entry.module == Module::MODBUS_TCP) {
             ModbusRange range{};
             if (!parseModbusRange(text, &range)) return "modbus_tcp allow must be u<unit>/<co|hr><start>:<count>[=<min>..<max>]";
+        } else if (entry.module == Module::MQTT) {
+            if (!isValidAllowTopic(text, length)) return "mqtt allow topics must hold no + or #, not start with $, and * only at the end";
         } else if (!isValidAllowPath(text, length)) {
             return "http allow paths must start with /, hold no space or ?, and * only at the end";
         }
@@ -368,7 +378,7 @@ Verdict classify(const PolicyRequest &request) {
         if ((write && request.access == Access::READ) || (!write && request.access == Access::WRITE)) return Verdict::BAD_ARGS;
         return write ? Verdict::WRITE : Verdict::READ;
     }
-    if (request.access == Access::WRITE) return Verdict::WRITE;
+    if (request.access == Access::WRITE || request.module == Module::MQTT) return Verdict::WRITE;
 
     if (isHttpModule(request.module)) {
         if (request.method == nullptr || request.path == nullptr) return Verdict::BAD_ARGS;
@@ -383,7 +393,10 @@ Verdict classify(const PolicyRequest &request) {
 GrantMatch matchWriteGrant(const PolicyRequest &request, const GrantEntry *entries, size_t count, int *entryIndex) {
     *entryIndex = -1;
     bool outOfRange = false;
-    size_t pathLength = isHttpModule(request.module) ? httpPathLength(request.path) : 0;
+    bool http = isHttpModule(request.module), mqtt = request.module == Module::MQTT;
+    const char *subject = mqtt ? request.topic : request.path;
+    size_t subjectLength = 0;
+    if (subject != nullptr) subjectLength = mqtt ? strlen(subject) : httpPathLength(subject);
     for (size_t i = 0; i < count; i++) {
         const GrantEntry &e = entries[i];
         if (!sameTarget(e, request)) continue;
@@ -393,8 +406,8 @@ GrantMatch matchWriteGrant(const PolicyRequest &request, const GrantEntry *entri
         }
         for (size_t a = 0; a < e.allowCount; a++) {
             bool admitted = false;
-            if (isHttpModule(request.module)) {
-                admitted = request.path != nullptr && slotMatchesPath(e.allow[a], request.path, pathLength);
+            if (http || mqtt) {
+                admitted = subject != nullptr && slotMatches(e.allow[a], subject, subjectLength);
             } else if (!isRawModule(request.module)) {
                 char text[GRANT_ALLOW_SLOT_BYTES + 1];
                 size_t length = slotLength(e.allow[a]);

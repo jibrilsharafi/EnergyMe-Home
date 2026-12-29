@@ -386,6 +386,7 @@ bool parseArgs(Validation &v, Job &job, JsonVariantConst value, StepArgs &out, b
         case Module::MODBUS_TCP: unknown = unknownKey(args, MODBUS_KEYS, COUNT_OF(MODBUS_KEYS)); break;
         case Module::TCP: unknown = unknownKey(args, TCP_KEYS, COUNT_OF(TCP_KEYS)); break;
         case Module::UDP: unknown = unknownKey(args, UDP_KEYS, COUNT_OF(UDP_KEYS)); break;
+        case Module::MQTT: break; // refused by parseJob
     }
     if (unknown != nullptr) return fail(v.error, BAD_JOB, job.id, unknown);
     switch (job.module) {
@@ -394,6 +395,7 @@ bool parseArgs(Validation &v, Job &job, JsonVariantConst value, StepArgs &out, b
         case Module::MODBUS_TCP: return parseModbusArgs(v, job, args, out, write);
         case Module::TCP:
         case Module::UDP: return parseRawArgs(v, job, args, out);
+        case Module::MQTT: break;
     }
     return fail(v.error, BAD_JOB, job.id, "module");
 }
@@ -644,7 +646,8 @@ bool parseJob(Validation &v, size_t index, JsonVariantConst value) {
         job.hasMac = true;
     }
 
-    if (getString(object["module"], 1, 16, &text, &length) != Got::OK || !GatewayLogic::parseModule(text, &job.module))
+    if (getString(object["module"], 1, 16, &text, &length) != Got::OK || !GatewayLogic::parseModule(text, &job.module) ||
+        job.module == Module::MQTT) // publish only: nothing to read
         return fail(v.error, BAD_JOB, job.id, "module");
 
     if (getInt(object["interval_s"], INTERVAL_MIN_S, INTERVAL_MAX_S, &number) != Got::OK) return fail(v.error, BAD_JOB, job.id, "interval_s");
@@ -739,6 +742,7 @@ bool isRead(const Job &job, const Step &step, bool modbusWrite) {
         case Module::TCP:
         case Module::UDP:
             return args.payload == nullptr || !GatewayLogic::hasPlaceholder(args.payload, strlen(args.payload));
+        case Module::MQTT: break;
     }
     return false;
 }

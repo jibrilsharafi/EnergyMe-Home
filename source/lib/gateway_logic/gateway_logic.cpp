@@ -35,6 +35,7 @@ constexpr OpEntry OPS[] = {
     {"udp_listen", Op::UDP_LISTEN},
     {"mdns_query", Op::MDNS_QUERY},
     {"batch", Op::BATCH},
+    {"mqtt_publish", Op::MQTT_PUBLISH},
 };
 
 void putU16(uint8_t *p, uint16_t v) {
@@ -77,6 +78,7 @@ bool isBatchOp(Op op) {
         case Op::DISCOVER:
         case Op::UDP_LISTEN:
         case Op::MDNS_QUERY:
+        case Op::MQTT_PUBLISH:
             return true;
         default:
             return false;

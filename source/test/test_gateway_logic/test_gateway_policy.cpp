@@ -123,6 +123,7 @@ void test_parse_module(void) {
     TEST_ASSERT_TRUE(parseModule("modbus_tcp", &m) && m == Module::MODBUS_TCP);
     TEST_ASSERT_TRUE(parseModule("tcp", &m) && m == Module::TCP);
     TEST_ASSERT_TRUE(parseModule("udp", &m) && m == Module::UDP);
+    TEST_ASSERT_TRUE(parseModule("mqtt", &m) && m == Module::MQTT);
     TEST_ASSERT_FALSE(parseModule("ftp", &m));
     TEST_ASSERT_FALSE(parseModule("HTTP", &m));
     TEST_ASSERT_FALSE(parseModule(nullptr, &m));

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Jibril Sharafi
 
 // Protocol modules of the gateway executor (openspec capability:
-// gateway-modules): http/https, modbus_tcp, tcp, udp. Each runs after every
+// gateway-modules): http/https, modbus_tcp, tcp, udp, mqtt. Each runs after every
 // pre-socket check passed; reason details keep the wording of the previous
 // per-op functions so command replies stay byte-identical.
 
@@ -11,6 +11,7 @@
 #include <WiFi.h>
 
 #include "gateway_logic.h"
+#include "gateway_mqtt.h"
 #include "gateway_stream.h"
 
 using namespace GatewayLogic;
@@ -424,6 +425,52 @@ namespace GatewayExec
         result.firstByteMs = elapsedSince(prepared.start);
         result.bytesRx = result.bodyLength;
         result.truncated = result.bodyLength >= UDP_REPLY_MAX;
+        setOutcome(result, Status::OK, "");
+    }
+
+    // MQTT
+    // ====
+
+    void runMqtt(const Prepared& prepared, Result& result) {
+        GatewayNet::Connection connection;
+        if (!connectAndSend(connection, prepared, result, false, prepared.wire, prepared.connectLength)) return;
+
+        uint8_t reply[MQTT_REPLY_BYTES];
+        bool closed = false;
+        if (!_readExact(connection, reply, sizeof(reply), prepared, result, &closed)) {
+            setOutcome(result, Status::FAILED, closed ? "NO_REPLY" : "TIMEOUT", "The broker did not answer the MQTT connect");
+            return;
+        }
+        uint8_t returnCode = 0;
+        if (!parseMqttConnack(reply, &returnCode)) {
+            setOutcome(result, Status::FAILED, "BAD_RESPONSE", "Not an MQTT CONNACK");
+            return;
+        }
+        result.protoStatus = returnCode;
+        if (returnCode != 0) {
+            setOutcome(result, Status::FAILED, "MQTT_REFUSED", "Broker refused the connection: %s (%u)", mqttConnackText(returnCode), returnCode);
+            return;
+        }
+
+        size_t publishLength = prepared.wireLength - prepared.connectLength;
+        GatewayNet::Status sent = connection.writeAll(prepared.wire + prepared.connectLength, publishLength, prepared.deadline);
+        if (sent != GatewayNet::Status::OK) {
+            setOutcome(result, Status::FAILED, sent == GatewayNet::Status::TIMEOUT ? "TIMEOUT" : "NO_REPLY", "The broker did not take the publish");
+            return;
+        }
+        result.bytesTx += publishLength;
+        if (prepared.request->qos > 0) {
+            if (!_readExact(connection, reply, sizeof(reply), prepared, result, &closed)) {
+                // A broker may drop the client on a topic its access list denies.
+                setOutcome(result, Status::FAILED, closed ? "NO_REPLY" : "TIMEOUT", "Publish sent but not acknowledged by the broker");
+                return;
+            }
+            if (!isMqttPuback(reply)) {
+                setOutcome(result, Status::FAILED, "BAD_RESPONSE", "Not the PUBACK of this publish");
+                return;
+            }
+        }
+        connection.writeAll(MQTT_DISCONNECT, sizeof(MQTT_DISCONNECT), prepared.deadline);
         setOutcome(result, Status::OK, "");
     }
 }
