@@ -102,6 +102,8 @@ Press **Finish** to save. **Skip setup** on the first step stores only the cloud
 
 Go to **Channels** in the top menu and configure each channel that has a CT connected.
 
+At the top of the page, next to the supply phase, leave **Nominal voltage** on `Automatic` if your mains is 100, 120 or 230 V. Change it only if it is different, for example 110 or 127 V. It only sets when the voltage counts as too low or too high; the measurements do not change.
+
 Each channel has the following fields:
 
 | Field | What it means |

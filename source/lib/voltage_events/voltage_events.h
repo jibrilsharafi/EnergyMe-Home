@@ -29,6 +29,11 @@ constexpr uint32_t REFERENCE_WINDOWS = 50; // Normal windows in a row for a refe
 constexpr float REFERENCE_MIN_CHANGE = 0.005f; // Below this the thresholds in the chip are left as they are
 constexpr uint32_t MAX_LOGS_PER_HOUR = 10;
 
+// The nominal voltage set by the user: automatic, or a value the power supply of the meter takes
+constexpr uint16_t NOMINAL_AUTOMATIC = 0;
+constexpr uint16_t NOMINAL_MIN = 100;
+constexpr uint16_t NOMINAL_MAX = 240;
+
 enum class Kind : uint8_t { DIP, SWELL };
 
 struct Thresholds { // In LSB of the peak register
@@ -46,6 +51,7 @@ struct Event {
 
 struct State {
     // Reference
+    uint16_t setNominal = NOMINAL_AUTOMATIC; // The setting it was taken with
     uint16_t nominal = 0; // 0 while there is no reference
     float peakPerVolt = 0.0f;
     uint16_t candidateNominal = 0;
@@ -68,13 +74,19 @@ struct LogBudget {
     uint32_t used = 0;
 };
 
-// Closest of 100, 120 and 230 V, or 0 if the voltage is not within the limits of any of them
-uint16_t nominalFor(float voltage);
+bool isValidNominal(uint32_t nominal);
+
+// The nominal set, or the closest of 100, 120 and 230 V. 0 if the voltage is not within its limits
+uint16_t nominalFor(float voltage, uint16_t setNominal);
+
+// Same, but always one: also for a voltage outside the limits, which is what a warning looks for
+uint16_t nominalInUse(const State& state, float voltage, uint16_t setNominal);
 
 // Feed the RMS and the peak of one accumulation window. Returns true when the thresholds in the
 // chip have to be written. While an event is open the peak is ignored, and an RMS that stays
 // normal says that the reference is wrong: the event is dropped and the reference taken again.
-bool onWindow(State& state, float voltage, uint32_t peak, Thresholds& thresholds);
+// Another setNominal does the same.
+bool onWindow(State& state, float voltage, uint32_t peak, uint16_t setNominal, Thresholds& thresholds);
 
 // A SAG or OV interrupt. The caller must have reset the peak register at nowMs.
 void onInterrupt(State& state, Kind kind, uint64_t startMs, uint64_t nowMs);

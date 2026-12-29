@@ -214,24 +214,18 @@ void test_read_failure_evidence(void) {
     TEST_ASSERT_EQUAL(Evidence::Good, readFailureEvidence(0, 30));
 }
 
-void test_nominal_voltage_selection(void) {
-    TEST_ASSERT_EQUAL_FLOAT(230.0f, nearestNominalVoltage(235.0f));
-    TEST_ASSERT_EQUAL_FLOAT(120.0f, nearestNominalVoltage(118.0f));
-    TEST_ASSERT_EQUAL_FLOAT(120.0f, nearestNominalVoltage(110.0f));
-}
-
 void test_nominal_frequency_selection(void) {
     TEST_ASSERT_EQUAL_FLOAT(50.0f, nearestNominalFrequency(49.8f));
     TEST_ASSERT_EQUAL_FLOAT(60.0f, nearestNominalFrequency(59.2f));
 }
 
 void test_voltage_evidence(void) {
-    TEST_ASSERT_EQUAL(Evidence::Good, voltageEvidence(230.0f, 0.10f));
-    TEST_ASSERT_EQUAL(Evidence::Good, voltageEvidence(215.0f, 0.10f));
-    TEST_ASSERT_EQUAL(Evidence::Bad, voltageEvidence(195.0f, 0.10f));  // -15% on 230
-    TEST_ASSERT_EQUAL(Evidence::Bad, voltageEvidence(140.0f, 0.10f));  // +17% on 120
-    TEST_ASSERT_EQUAL(Evidence::None, voltageEvidence(0.0f, 0.10f));   // no reading
-    TEST_ASSERT_EQUAL(Evidence::None, voltageEvidence(-5.0f, 0.10f));
+    TEST_ASSERT_EQUAL(Evidence::Good, voltageEvidence(230.0f, 230.0f, 0.10f));
+    TEST_ASSERT_EQUAL(Evidence::Good, voltageEvidence(215.0f, 230.0f, 0.10f));
+    TEST_ASSERT_EQUAL(Evidence::Bad, voltageEvidence(195.0f, 230.0f, 0.10f));  // -15% on 230
+    TEST_ASSERT_EQUAL(Evidence::Bad, voltageEvidence(140.0f, 120.0f, 0.10f));  // +17% on 120
+    TEST_ASSERT_EQUAL(Evidence::None, voltageEvidence(0.0f, 230.0f, 0.10f));   // no reading
+    TEST_ASSERT_EQUAL(Evidence::None, voltageEvidence(-5.0f, 230.0f, 0.10f));
 }
 
 void test_frequency_evidence(void) {
@@ -369,7 +363,6 @@ int main(int argc, char **argv) {
     RUN_TEST(test_channel_mismatch_bad_when_mostly_clamped);
     RUN_TEST(test_channel_mismatch_good_when_readings_flow);
     RUN_TEST(test_read_failure_evidence);
-    RUN_TEST(test_nominal_voltage_selection);
     RUN_TEST(test_nominal_frequency_selection);
     RUN_TEST(test_voltage_evidence);
     RUN_TEST(test_frequency_evidence);

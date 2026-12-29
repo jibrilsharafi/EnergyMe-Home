@@ -169,6 +169,7 @@
 #define CONFIG_SAMPLE_TIME_KEY "sample_time"
 #define CONFIG_VOLTAGE_PHASE_KEY "voltage_phase" // u8, PHASE_1..PHASE_3 (13 chars)
 #define CONFIG_NO_NEUTRAL_KEY "no_neutral" // bool, supply without neutral: the meter's N is on the line lagging the voltage phase
+#define CONFIG_NOMINAL_VOLTAGE_KEY "nominal_voltage" // u16, V, 0 = automatic (15 chars, the longest NVS takes)
 #define CONFIG_AV_GAIN_KEY "av_gain"
 #define CONFIG_AI_GAIN_KEY "ai_gain"
 #define CONFIG_BI_GAIN_KEY "bi_gain"
@@ -642,6 +643,12 @@ namespace Ade7953
     // when invalid, before the boot load, not stored, or no neutral with a split-phase 240 V channel
     bool setVoltagePhase(Phase voltagePhase, bool noNeutral);
     bool isVoltagePhaseStored(); // NVS holds getVoltagePhase(): false before the boot load or after a failed migration write
+
+    // Nominal mains voltage. Only the voltage warning and the dips and swells look at it, no measurement does
+    uint16_t getNominalVoltage(); // As set: 0 is automatic
+    bool isNominalVoltageLoaded(); // False when the meter did not start or NVS could not be read: getNominalVoltage() is then only the default
+    uint16_t getNominalVoltageInUse(); // Never 0
+    bool setNominalVoltage(uint16_t nominalVoltage); // False when invalid or not stored (nothing changed)
 
     // Channel data management
     bool isChannelActive(uint8_t channelIndex);

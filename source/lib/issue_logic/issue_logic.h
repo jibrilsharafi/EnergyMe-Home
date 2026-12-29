@@ -142,14 +142,13 @@ Evidence channelMismatchEvidence(uint32_t evidenceDelta, uint32_t clampedDelta,
 // reaches failureThreshold, good when a window stays below it.
 Evidence readFailureEvidence(uint64_t failureDelta, uint64_t failureThreshold);
 
-// Nominal mains references (the supported grids): 120 V / 230 V, 50 Hz / 60 Hz.
-float nearestNominalVoltage(float voltage);
+// 50 or 60 Hz. The nominal voltage can be set by the user, so it comes from the caller.
 float nearestNominalFrequency(float frequency);
 
 // Out-of-range checks return Evidence so they plug into the same streak
 // hysteresis (sustained deviation raises; one in-range window clears).
 // A non-positive / absurd reading carries no evidence (meter not reading).
-Evidence voltageEvidence(float voltage, float fractionTolerance);
+Evidence voltageEvidence(float voltage, float nominal, float fractionTolerance);
 Evidence frequencyEvidence(float frequency, float hzTolerance);
 
 } // namespace IssueLogic

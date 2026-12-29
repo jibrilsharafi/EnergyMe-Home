@@ -681,6 +681,20 @@ class EnergyMeAPI {
     }
 
     /**
+     * Get the nominal mains voltage as set, 0 for automatic
+     */
+    async getAde7953NominalVoltage() {
+        return this.get('ade7953/nominal-voltage');
+    }
+
+    /**
+     * Set the nominal mains voltage (100-240 V, or 0 for automatic)
+     */
+    async setAde7953NominalVoltage(nominalVoltage) {
+        return this.put('ade7953/nominal-voltage', { nominalVoltage });
+    }
+
+    /**
      * Read ADE7953 register
      */
     async readAde7953Register(address, bits = 32, signed = false) {

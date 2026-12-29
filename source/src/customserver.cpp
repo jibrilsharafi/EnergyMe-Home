@@ -14,6 +14,7 @@
 #include "modbustcp.h" // Local integrations are started/stopped to follow the STA link
 #include "taskprofiler.h"
 #include "duration_format.h"
+#include "voltage_events.h"
 #include "shadow.h"
 #include "factory_keys.h"
 #include <Preferences.h>
@@ -3734,6 +3735,46 @@ namespace CustomServer
                 }
             });
         server.addHandler(setVoltagePhaseHandler);
+
+        // === NOMINAL VOLTAGE ENDPOINTS ===
+
+        server.on("/api/v1/ade7953/nominal-voltage", HTTP_GET, [](AsyncWebServerRequest *request)
+                  {
+            if (!Ade7953::isNominalVoltageLoaded()) {
+                _sendErrorResponse(request, HTTP_CODE_SERVICE_UNAVAILABLE, "Nominal voltage not loaded (meter not initialized or NVS read failed)");
+                return;
+            }
+
+            SpiRamAllocator allocator;
+            JsonDocument doc(&allocator);
+
+            doc["nominalVoltage"] = Ade7953::getNominalVoltage();
+
+            _sendJsonResponse(request, doc);
+        });
+
+        static AsyncCallbackJsonWebHandler *setNominalVoltageHandler = new AsyncCallbackJsonWebHandler(
+            "/api/v1/ade7953/nominal-voltage",
+            [](AsyncWebServerRequest *request, JsonVariant &json)
+            {
+                if (!_validateRequest(request, "PUT", HTTP_MAX_CONTENT_LENGTH_ADE7953_NOMINAL_VOLTAGE)) return;
+
+                JsonVariantConst nominalVoltage = json["nominalVoltage"];
+                if (!nominalVoltage.is<uint16_t>() || !VoltageEvents::isValidNominal(nominalVoltage.as<uint16_t>())) {
+                    _sendErrorResponse(request, HTTP_CODE_BAD_REQUEST, "nominalVoltage field must be 0 (automatic) or an integer 100-240");
+                    return;
+                }
+
+                if (Ade7953::setNominalVoltage(nominalVoltage.as<uint16_t>()))
+                {
+                    _sendSuccessResponse(request, "Nominal voltage updated successfully");
+                }
+                else
+                {
+                    _sendErrorResponse(request, HTTP_CODE_INTERNAL_SERVER_ERROR, "Nominal voltage not set (see the device log)");
+                }
+            });
+        server.addHandler(setNominalVoltageHandler);
 
         // === CHANNEL DATA ENDPOINTS ===
         

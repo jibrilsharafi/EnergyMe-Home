@@ -474,13 +474,14 @@ namespace IssueRegistry
         MeterValues meterValues;
         float voltage = 0.0f;
         if (Ade7953::getMeterValues(meterValues, 0)) voltage = Ade7953::getV1Voltage();
-        IssueLogic::Evidence voltageEv = IssueLogic::voltageEvidence(voltage, ISSUE_VOLTAGE_TOLERANCE_FRACTION);
+        const uint16_t nominalVoltage = Ade7953::getNominalVoltageInUse();
+        IssueLogic::Evidence voltageEv = IssueLogic::voltageEvidence(voltage, nominalVoltage, ISSUE_VOLTAGE_TOLERANCE_FRACTION);
         _voltageStreak = IssueLogic::updateStreak(_voltageStreak, voltageEv);
         bool voltageBad = (_voltageStreak >= ISSUE_STREAK_TO_RAISE);
         message[0] = '\0';
         if (voltageBad) {
-            snprintf(message, sizeof(message), "Mains voltage %.1f V is over %.0f%% away from nominal %.0f V",
-                     voltage, ISSUE_VOLTAGE_TOLERANCE_FRACTION * 100.0f, IssueLogic::nearestNominalVoltage(voltage));
+            snprintf(message, sizeof(message), "Mains voltage %.1f V is over %.0f%% away from nominal %u V",
+                     voltage, ISSUE_VOLTAGE_TOLERANCE_FRACTION * 100.0f, nominalVoltage);
         }
         _updateInstance(IssueLogic::Code::VoltageOutOfRange, ISSUE_GLOBAL_SCOPE, voltageBad, message);
 

@@ -903,6 +903,8 @@ static void _reportMeter(JsonDocument& doc) {
         rep["voltage_phase"] = nullptr;
         rep["no_neutral"] = nullptr;
     }
+    if (Ade7953::isNominalVoltageLoaded()) rep["nominal_voltage"] = Ade7953::getNominalVoltage();
+    else rep["nominal_voltage"] = nullptr;
 }
 
 static bool _applyMeter(JsonObjectConst delta, JsonObject reported) {
@@ -954,6 +956,16 @@ static bool _applyMeter(JsonObjectConst delta, JsonObject reported) {
             applied = true;
         } else {
             LOG_WARNING("Rejected voltage_phase/no_neutral");
+        }
+    }
+
+    JsonVariantConst nv = delta["nominal_voltage"];
+    if (!nv.isNull()) {
+        if (nv.is<uint16_t>() && Ade7953::setNominalVoltage(nv.as<uint16_t>())) {
+            reported["nominal_voltage"] = Ade7953::getNominalVoltage();
+            applied = true;
+        } else {
+            LOG_WARNING("Rejected nominal_voltage");
         }
     }
 

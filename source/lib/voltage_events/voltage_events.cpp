@@ -45,17 +45,44 @@ static bool closeEvent(State& state, Event& event) {
     return true;
 }
 
-uint16_t nominalFor(float voltage) {
+static uint16_t closestNominal(float voltage) {
     uint16_t closest = NOMINALS[0];
     for (uint16_t nominal : NOMINALS) {
         if (fabsf(voltage - (float)nominal) < fabsf(voltage - (float)closest)) closest = nominal;
     }
-    const float ratio = voltage / (float)closest;
-    return ratio >= DIP_RATIO && ratio <= SWELL_RATIO ? closest : 0;
+    return closest;
 }
 
-bool onWindow(State& state, float voltage, uint32_t peak, Thresholds& thresholds) {
-    const uint16_t nominal = nominalFor(voltage);
+static bool isNormal(float voltage, uint16_t nominal) {
+    if (nominal == 0) return false;
+    const float ratio = voltage / (float)nominal;
+    return ratio >= DIP_RATIO && ratio <= SWELL_RATIO;
+}
+
+bool isValidNominal(uint32_t nominal) {
+    return nominal == NOMINAL_AUTOMATIC || (nominal >= NOMINAL_MIN && nominal <= NOMINAL_MAX);
+}
+
+uint16_t nominalFor(float voltage, uint16_t setNominal) {
+    const uint16_t nominal = setNominal != NOMINAL_AUTOMATIC ? setNominal : closestNominal(voltage);
+    return isNormal(voltage, nominal) ? nominal : 0;
+}
+
+uint16_t nominalInUse(const State& state, float voltage, uint16_t setNominal) {
+    if (setNominal != NOMINAL_AUTOMATIC) return setNominal;
+    const uint16_t reference = state.nominal; // Read once: the meter task can change it meanwhile
+    return reference != 0 ? reference : closestNominal(voltage);
+}
+
+bool onWindow(State& state, float voltage, uint32_t peak, uint16_t setNominal, Thresholds& thresholds) {
+    if (setNominal != state.setNominal) {
+        state = State{};
+        state.setNominal = setNominal;
+        return false; // With an event open there was no peak for this window
+    }
+
+    // From 108 to 110 V both 100 and 120 V fit: the one in use stays
+    const uint16_t nominal = isNormal(voltage, state.nominal) ? state.nominal : nominalFor(voltage, setNominal);
     if (nominal != state.candidateNominal) restartReference(state);
     if (nominal == 0) return false;
 
@@ -65,8 +92,10 @@ bool onWindow(State& state, float voltage, uint32_t peak, Thresholds& thresholds
     if (state.windows < REFERENCE_WINDOWS) return false;
 
     if (state.isOpen) {
-        // Not for another nominal: 230 V down to 120 V for this long is a dip
-        if (nominal == state.nominal) state = State{};
+        // Not for another nominal: 230 V down to 120 V for this long is a dip, 120 V up to 215 V a
+        // lost neutral. Only from 100 to 120 V: a 120 V supply that starts at 109 V passes for 100 V
+        const bool isLearnedLow = state.kind == Kind::SWELL && nominal == 120;
+        if (nominal == state.nominal || isLearnedLow) state = State{};
         return false;
     }
 
