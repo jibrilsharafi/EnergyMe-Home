@@ -730,6 +730,8 @@ static void _restartTask(void* parameter) {
     vTaskDelete(NULL);
 }
 
+bool isRestartInProgress() { return _restartTaskHandle != NULL; }
+
 bool setRestartSystem(const char* reason, bool factoryReset) {
     LOG_INFO("Restart required for reason: %s%s", reason, factoryReset ? ". Factory reset required" : "");
 

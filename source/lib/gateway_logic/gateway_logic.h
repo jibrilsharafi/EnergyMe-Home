@@ -23,7 +23,7 @@ inline constexpr size_t RESPONSE_CAP_BYTES = 4096;
 inline constexpr size_t HTTP_HEADER_CAP_BYTES = 2048; // Status line + headers of a LAN reply
 inline constexpr size_t HTTP_PATH_MAX_LEN = 512;
 
-enum class Op { UNKNOWN, PING, NET_SCAN, HTTP_REQUEST, MODBUS_READ, MODBUS_WRITE, UDP_SEND, TUNNEL_OPEN, TUNNEL_CLOSE, TCP_REQUEST, HTTPS_REQUEST, TLS_PROBE, SECRET_SET, SECRET_DELETE, COLLECTOR_STATUS, WIFI_SCAN, DISCOVER, UDP_LISTEN, MDNS_QUERY };
+enum class Op { UNKNOWN, PING, NET_SCAN, HTTP_REQUEST, MODBUS_READ, MODBUS_WRITE, UDP_SEND, TUNNEL_OPEN, TUNNEL_CLOSE, TCP_REQUEST, HTTPS_REQUEST, TLS_PROBE, SECRET_SET, SECRET_DELETE, COLLECTOR_STATUS, WIFI_SCAN, DISCOVER, UDP_LISTEN, MDNS_QUERY, BATCH };
 
 Op parseOp(const char *op);
 const char *opName(Op op);
@@ -39,6 +39,22 @@ bool isPrivateIpv4(const uint8_t ip[4]);
 uint32_t clampTimeoutMs(int64_t requested); // <=0 -> default
 uint32_t clampUdpWaitMs(int64_t requested); // <0 -> 0
 uint32_t clampPingCount(int64_t requested); // <=0 -> default
+
+// ---------------------------------------------------------------------------
+// Batch: several primitives in one command
+// ---------------------------------------------------------------------------
+
+inline constexpr size_t BATCH_MAX_STEPS = 8;
+inline constexpr uint32_t BATCH_STEP_DELAY_MAX_MS = 5000;
+inline constexpr uint32_t BATCH_START_WINDOW_MS = 30000; // no step starts later than this
+inline constexpr size_t BATCH_KEY_BUFFER = 32;
+
+// Excluded: net_scan (up to 30 s on its own), the secret ops, a nested batch and
+// the ops the gateway task does not run (tunnel, collector_status).
+bool isBatchOp(Op op);
+
+// "s<step>_<key>". False when it does not fit or is not a valid AWS IoT result key ([a-zA-Z0-9_-]).
+bool formatBatchKey(size_t step, const char *key, char *out, size_t cap);
 
 bool isValidPort(int64_t port);
 bool isAllowedHttpMethod(const char *method);

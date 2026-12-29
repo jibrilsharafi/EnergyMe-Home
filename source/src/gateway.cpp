@@ -1430,6 +1430,152 @@ namespace Gateway
         _setBool(result, "truncated", truncated);
     }
 
+    static void _runBatch(JsonObjectConst args, JsonDocument& doc, const char* executionId);
+
+    static void _dispatch(Op op, JsonObjectConst args, JsonDocument& doc, const char* executionId) {
+        switch (op) {
+            case Op::HTTP_REQUEST: _runHttp(args, doc, executionId, false); break;
+            case Op::HTTPS_REQUEST: _runHttp(args, doc, executionId, true); break;
+            case Op::TLS_PROBE: _runTlsProbe(args, doc, executionId); break;
+            case Op::TCP_REQUEST: _runTcp(args, doc, executionId); break;
+            case Op::SECRET_SET: _runSecretSet(args, doc, executionId); break;
+            case Op::SECRET_DELETE: _runSecretDelete(args, doc, executionId); break;
+            case Op::PING: _runPing(args, doc, executionId); break;
+            case Op::UDP_SEND: _runUdp(args, doc, executionId); break;
+            case Op::MODBUS_READ: _runModbus(args, doc, executionId, false); break;
+            case Op::MODBUS_WRITE: _runModbus(args, doc, executionId, true); break;
+            case Op::NET_SCAN: _runScan(args, doc, executionId); break;
+            case Op::WIFI_SCAN: _runWifiScan(args, doc, executionId); break;
+            case Op::DISCOVER: _runDiscover(args, doc, executionId); break;
+            case Op::UDP_LISTEN: _runUdpListen(args, doc, executionId); break;
+            case Op::MDNS_QUERY: _runMdnsQuery(args, doc, executionId); break;
+            case Op::BATCH: _runBatch(args, doc, executionId); break;
+            default: _reject(doc, "UNKNOWN_OP", GatewayLogic::opName(op)); break;
+        }
+    }
+
+    // Batch
+    // =====
+    //
+    // Each step runs exactly as its own command would, grants included. The shape
+    // of every step is checked before the first one runs, so a malformed batch
+    // writes nothing. Step results keep their keys behind "s<step>_", which
+    // preserves the s/b/bin attributes and avoids JSON escaped inside JSON.
+
+    __attribute__((noinline)) static bool _readBatch(JsonObjectConst args, JsonDocument& doc, JsonArrayConst* steps, bool* stopOnError) {
+        *steps = args["steps"].as<JsonArrayConst>();
+        if (steps->isNull() || steps->size() == 0 || steps->size() > GatewayLogic::BATCH_MAX_STEPS) {
+            _reject(doc, "BAD_ARGS", "steps must be an array of 1-8 steps");
+            return false;
+        }
+        *stopOnError = true;
+        if (!args["stop_on_error"].isNull() && !_readFlag(args, "stop_on_error", doc, stopOnError)) return false;
+        size_t index = 0;
+        int64_t totalDelayMs = 0;
+        for (JsonVariantConst step : *steps) {
+            const char* problem = nullptr;
+            int64_t delayMs = 0;
+            if (!step.is<JsonObjectConst>()) problem = "must be an object";
+            else if (!GatewayLogic::isBatchOp(GatewayLogic::parseOp(step["op"].as<const char*>()))) problem = "has an op that cannot run in a batch";
+            else if (!step["args"].isNull() && !step["args"].is<JsonObjectConst>()) problem = "args must be an object";
+            else if (!_readInt(step.as<JsonObjectConst>(), "delay_ms", 0, &delayMs) || delayMs < 0 || delayMs > GatewayLogic::BATCH_STEP_DELAY_MAX_MS) problem = "delay_ms must be 0-5000";
+            if (problem != nullptr) {
+                char description[80];
+                snprintf(description, sizeof(description), "Step %u %s", (unsigned)index, problem);
+                _reject(doc, "BAD_ARGS", description);
+                return false;
+            }
+            totalDelayMs += delayMs;
+            index++;
+        }
+        if (totalDelayMs > GatewayLogic::BATCH_START_WINDOW_MS) {
+            _reject(doc, "BAD_ARGS", "The delays add up to more than 30 s");
+            return false;
+        }
+        return true;
+    }
+
+    // Why no further step may start, or nullptr.
+    static const char* _batchStopReason(uint64_t startMs) {
+        if (!_enabled) return "GATEWAY_DISABLED";
+        // The restart stops the gateway task last, so its notification alone would let writes start meanwhile.
+        if (isRestartInProgress()) return "STOPPING";
+        if (millis64() - startMs > GatewayLogic::BATCH_START_WINDOW_MS) return "BATCH_TIMEOUT";
+        return nullptr;
+    }
+
+    // Each value that does not fit the budget is dropped on its own, so a write keeps
+    // its status_code when its body is too large.
+    __attribute__((noinline)) static void _addBatchStep(JsonObject result, size_t index, JsonDocument& step, size_t* used) {
+        char key[GatewayLogic::BATCH_KEY_BUFFER];
+        auto stepKey = [&](const char* name) -> const char* {
+            GatewayLogic::formatBatchKey(index, name, key, sizeof(key));
+            return key;
+        };
+        _setString(result, stepKey("status"), step["status"] | "FAILED");
+        JsonObjectConst reason = step["statusReason"];
+        if (!reason.isNull()) {
+            _setString(result, stepKey("code"), reason["reasonCode"]);
+            // A reason can quote a request path cut by its buffer: one invalid byte would make AWS refuse every step's result.
+            const char* description = reason["reasonDescription"] | "";
+            size_t length = 0;
+            if (GatewayLogic::utf8TextLength((const uint8_t*)description, strlen(description), true, &length)) {
+                result[stepKey("reason")]["s"] = JsonString(description, length);
+            }
+        }
+        for (JsonPairConst value : step["result"].as<JsonObjectConst>()) {
+            size_t size = measureJson(value.value());
+            if (*used + size > GATEWAY_BATCH_RESULT_BUDGET || !GatewayLogic::formatBatchKey(index, value.key().c_str(), key, sizeof(key))) {
+                _setBool(result, stepKey("omitted"), true);
+                continue;
+            }
+            *used += size;
+            result[key] = value.value();
+        }
+    }
+
+    __attribute__((noinline)) static void _failBatch(JsonDocument& doc, const char* code, const char* format, size_t step) {
+        char description[48];
+        snprintf(description, sizeof(description), format, (unsigned)step);
+        _fail(doc, code, description);
+    }
+
+    __attribute__((noinline)) static void _runBatch(JsonObjectConst args, JsonDocument& doc, const char* executionId) {
+        JsonArrayConst steps;
+        bool stopOnError = false; // set by _readBatch, which owns the default
+        if (!_readBatch(args, doc, &steps, &stopOnError)) return;
+        LOG_INFO("Gateway %s: batch of %u steps", executionId, (unsigned)steps.size());
+
+        uint64_t startMs = millis64();
+        JsonObject result = _succeed(doc); // a stop or a failed step overwrites the status below
+        size_t index = 0, used = 0, failedStep = GatewayLogic::BATCH_MAX_STEPS;
+        const char* stopReason = nullptr;
+        for (JsonObjectConst step : steps) {
+            uint32_t delayMs = step["delay_ms"] | 0u;
+            if (delayMs > 0) delay(delayMs);
+            stopReason = _batchStopReason(startMs);
+            if (stopReason != nullptr) break;
+
+            SpiRamAllocator allocator;
+            JsonDocument stepDoc(&allocator);
+            Op op = GatewayLogic::parseOp(step["op"].as<const char*>());
+            _dispatch(op, step["args"], stepDoc, executionId);
+            _addBatchStep(result, index, stepDoc, &used);
+            bool succeeded = stepDoc["status"] == "SUCCEEDED";
+            if (!succeeded) {
+                LOG_WARNING("Gateway %s: batch step %u %s %s %s", executionId, (unsigned)index, GatewayLogic::opName(op), stepDoc["status"] | "FAILED",
+                            stepDoc["statusReason"]["reasonCode"] | "");
+                if (failedStep == GatewayLogic::BATCH_MAX_STEPS) failedStep = index;
+            }
+            index++;
+            if (!succeeded && stopOnError) break;
+        }
+        _setNumber(result, "steps_run", (int64_t)index);
+
+        if (stopReason != nullptr) _failBatch(doc, stopReason, "Stopped before step %u", index);
+        else if (failedStep < GatewayLogic::BATCH_MAX_STEPS) _failBatch(doc, "STEP_FAILED", "Step %u did not succeed", failedStep);
+    }
+
     // Task plumbing
     // =============
 
@@ -1442,25 +1588,7 @@ namespace Gateway
         if (deserializeJson(argsDoc, request.args) || !argsDoc.is<JsonObject>()) {
             _reject(doc, "BAD_ARGS", "args must be a JSON object");
         } else {
-            JsonObjectConst args = argsDoc.as<JsonObjectConst>();
-            switch (request.op) {
-                case Op::HTTP_REQUEST: _runHttp(args, doc, request.executionId, false); break;
-                case Op::HTTPS_REQUEST: _runHttp(args, doc, request.executionId, true); break;
-                case Op::TLS_PROBE: _runTlsProbe(args, doc, request.executionId); break;
-                case Op::TCP_REQUEST: _runTcp(args, doc, request.executionId); break;
-                case Op::SECRET_SET: _runSecretSet(args, doc, request.executionId); break;
-                case Op::SECRET_DELETE: _runSecretDelete(args, doc, request.executionId); break;
-                case Op::PING: _runPing(args, doc, request.executionId); break;
-                case Op::UDP_SEND: _runUdp(args, doc, request.executionId); break;
-                case Op::MODBUS_READ: _runModbus(args, doc, request.executionId, false); break;
-                case Op::MODBUS_WRITE: _runModbus(args, doc, request.executionId, true); break;
-                case Op::NET_SCAN: _runScan(args, doc, request.executionId); break;
-                case Op::WIFI_SCAN: _runWifiScan(args, doc, request.executionId); break;
-                case Op::DISCOVER: _runDiscover(args, doc, request.executionId); break;
-                case Op::UDP_LISTEN: _runUdpListen(args, doc, request.executionId); break;
-                case Op::MDNS_QUERY: _runMdnsQuery(args, doc, request.executionId); break;
-                default: _reject(doc, "UNKNOWN_OP", GatewayLogic::opName(request.op)); break;
-            }
+            _dispatch(request.op, argsDoc.as<JsonObjectConst>(), doc, request.executionId);
         }
 
         const char* status = doc["status"] | "FAILED";

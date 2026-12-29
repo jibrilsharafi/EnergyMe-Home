@@ -13,7 +13,8 @@
 // tls_probe, modbus_read/write, udp_send, tcp_request) and the device runs it
 // against private IPv4 targets through the executor (gateway_executor.h). The
 // discovery ops (wifi_scan, discover, udp_listen, mdns_query) run here without a
-// cloud target address. All device knowledge lives in the cloud.
+// cloud target address. `batch` runs several of them in order in one command.
+// All device knowledge lives in the cloud.
 //
 // Threading: submit() and takeResult() are called only by the MQTT task, which
 // owns every publish. The primitives run in the gateway task, one at a time.
@@ -33,6 +34,8 @@
 #define GATEWAY_STATUS_DEBOUNCE_MS 2000          // info shadow report once the gateway status is stable this long
 #define GATEWAY_QUEUE_WAIT_MS 1000               // Task wakes this often to check for a stop request
 #define GATEWAY_SCAN_LIST_BUDGET 3500       // Serialized bytes per result list, so the response fits the 9 KB MQTT buffer
+// Serialized bytes of the step results of one batch; a value that does not fit is left out.
+#define GATEWAY_BATCH_RESULT_BUDGET (7 * 1024)
 // Decoded args. The inbound MQTT buffer (9 KB) is the real ceiling: 6 KB of
 // JSON is 8 KB once base64-encoded, plus the command envelope.
 #define GATEWAY_ARGS_MAX_BYTES (6 * 1024)
