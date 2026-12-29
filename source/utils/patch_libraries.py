@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Jibril Sharafi
-"""PlatformIO pre-script: applies utils/patches/<library>.patch to the installed web server libraries.
+"""PlatformIO pre-script: applies utils/patches/<library>.patch to the installed libraries.
 
 - ESPAsyncWebServer stores headers, parameters and form fields without a limit, before the login. The
   patch counts them with lib/request_budget.
@@ -9,6 +9,8 @@
   Fixed upstream by a rewrite in 3.6.0: drop that part when moving to it.
 - AsyncTCP also queues the received frames as they are. Over Ethernet they are in internal RAM, and a few
   connections sending together could fill it. The patch queues a copy in PSRAM.
+- espMqttClient allocates every packet in internal RAM, and for each one walks both heaps to check the free
+  memory. The patch allocates them in PSRAM, without the check.
 
 A patch that does not match the library exactly fails the build, so a new library version needs a new
 patch: `diff -ru a b` between two copies of its src/.

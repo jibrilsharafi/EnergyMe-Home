@@ -18,7 +18,7 @@ The device SHALL route only `.../request/json` to the command handler. AWS rejec
 - **THEN** the device does not route it to the handler and does not publish a status in response
 
 ### Requirement: Commands processed off the RX callback
-Command handling (per-channel NVS work and status publishes) SHALL run in the MQTT task body, not in the PubSubClient callback, to avoid corrupting the QoS1 PUBACK. Emitted `reasonCode`s SHALL be uppercased to the AWS `[A-Z0-9_-]+` pattern.
+Command handling (per-channel NVS work and status publishes) SHALL run in the MQTT task body, not in the MQTT receive callback. Emitted `reasonCode`s SHALL be uppercased to the AWS `[A-Z0-9_-]+` pattern.
 
 #### Scenario: Status published from the task body
 - **WHEN** a command requires NVS work and a status publish

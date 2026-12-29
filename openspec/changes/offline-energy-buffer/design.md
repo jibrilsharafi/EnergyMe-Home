@@ -54,13 +54,13 @@ Records are appended to `/offline_energy/<boundary-hour-unix>.bin`, one file per
 
 ### D4. Replay pacing
 Replay runs in `_handleConnectedState()` after alarms and the live publishes, one chunk per pass, with at least `OFFLINE_ENERGY_REPLAY_INTERVAL_MS` (1 s) between chunks.
-- A chunk holds decoded records up to 48 KB, sized with a 114 B worst-case element. It is published through `_publishJsonStreaming`, so the 9 KB PubSubClient buffer is not a ceiling.
-- The real ceiling is PubSubClient's 16-bit remaining length (64 KiB, see `CrashArchivePolicy`), which bites well before AWS's 128 KB limit.
+- A chunk holds decoded records up to 16 KB, sized with a 114 B worst-case element. It is published at QoS 1 and committed once the broker confirms it.
+- The ceiling is AWS's 128 KB limit.
 - Elements older than 14 days at build time are dropped (the cloud would reject the whole message).
-- A full 14-day, 16-channel backlog is about 750 chunks, which takes about 13 minutes at the minimum pace.
+- A full 14-day, 16-channel backlog is about 2250 chunks, which takes about 40 minutes at the minimum pace.
 
 ### D5. Delivery semantics: at-least-once, idempotent by key
-A replayed object carries exactly the timestamp captured for it, and only minutes whose live publish did not happen are captured. In `meter_state`, a duplicate therefore merges onto the same `(device_id, channel, ts)` key through `anyLast`, and Iceberg dedups on the same key. QoS 0 means a chunk accepted by the socket but lost when the link drops is not retried. That costs at most one chunk per outage end, and it is the same risk the live path already accepts.
+A replayed object carries exactly the timestamp captured for it, and only minutes without a confirmed live publish are captured. In `meter_state`, a duplicate therefore merges onto the same `(device_id, channel, ts)` key through `anyLast`, and Iceberg dedups on the same key. A chunk or a live minute whose confirmation is lost with the link is sent again, so duplicates are expected.
 
 ### D6. Restart rule and backoff ceiling
 - `MQTT_MAX_RETRY_INTERVAL` goes from 60 min to 10 min.

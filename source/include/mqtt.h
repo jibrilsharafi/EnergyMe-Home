@@ -8,9 +8,7 @@
 #include <ArduinoJson.h>
 #include <HTTPClient.h>
 #include <Preferences.h>
-#include <PubSubClient.h>
-#include <StreamUtils.h>
-#include <WiFiClientSecure.h>
+#include <Transport/ClientSecureSync.h>
 #include "esp_https_ota.h"
 #include "esp_http_client.h"
 #include "ade7953.h"
@@ -23,7 +21,7 @@
 #include "customlog.h"
 #include "globals.h"
 #include "offlineenergy.h"
-#include "probed_client.h"
+#include "reliable_mqtt.h"
 #include "structs.h"
 #include "utils.h"
 
@@ -86,14 +84,7 @@
 #define CLOUD_CLOCK_CHECK_MAX_ROUND_TRIP (10 * 1000) // Half of it is the error, to stay within the ClockTrust tolerance
 #define CLOUD_CLOCK_CHECK_TOKEN_PREFIX "clock-"
 
-// MQTT buffer sizes - all moved to PSRAM for better memory utilization
-// 9 KB sized for the worst-case inbound shadow /update/delta (changed desired
-// fields + per-field metadata) now that /update/accepted is intentionally not
-// subscribed. This static PubSubClient RX/TX buffer lives in internal RAM and
-// adds pressure at the TLS handshake (see the 2.0.0 esp-aes alloc memory) -
-// verify free internal heap after connect on real hardware.
-#define MQTT_BUFFER_SIZE (9 * 1024)
-#define MQTT_SUBSCRIBE_MESSAGE_BUFFER_SIZE (32 * 1024) // PSRAM buffer for MQTT subscribe messages (reduced for efficiency)
+#define MQTT_MAX_INBOUND_BYTES (32 * 1024) // Largest inbound message accepted, in PSRAM
 #define CERTIFICATE_BUFFER_SIZE (16 * 1024)   // PSRAM buffer for certificate storage (was 4KB)
 // Bytes the "coreDump" key, its quotes and the separating comma add on top of
 // the already-measured metadata, when sizing a crash message against the
@@ -113,13 +104,12 @@
 // on the longest gap between reads of any channel - rather than a separate literal, so the two never
 // drift apart: this deadline can never fire before the scheduler's own worst-case has had a chance to catch up.
 #define MQTT_ENERGY_PUBLISH_DEADLINE_SECONDS (CHANNEL_MAX_GAP_MS / 1000)
-// Offline energy replay: one chunk at a time, the next only once the broker has confirmed the last
-// (see MqttDeliveryProbe), spaced so live publishing keeps its cadence. Small chunks keep what a
-// flapping link has to resend small; well under the 64 KiB PubSubClient remaining-length ceiling.
+// Offline energy replay: one chunk at a time, the next only once the broker has confirmed the last,
+// spaced so live publishing keeps its cadence. Small chunks keep what a flapping link has to resend small.
 #define MQTT_OFFLINE_ENERGY_REPLAY_INTERVAL_MS 1000
+#define MQTT_OFFLINE_ENERGY_REPLAY_MAX_FAILURES 5 // In a row, then one attempt every slow interval
+#define MQTT_OFFLINE_ENERGY_REPLAY_SLOW_INTERVAL_MS (10 * 60 * 1000)
 #define MQTT_OFFLINE_ENERGY_REPLAY_MAX_PAYLOAD_BYTES (16 * 1024)
-// Longest wait for the PINGRESP confirming an energy publish; past it the data is sent again
-#define MQTT_DELIVERY_CONFIRM_TIMEOUT_MS (MQTT_OVERRIDE_KEEPALIVE * 1000UL)
 #ifdef ENV_DEV
 // In dev: send system_dynamic and statistics every minute so post-mortem
 // telemetry has the resolution needed to investigate behavior.
@@ -137,12 +127,15 @@
 // Records a single cycle will step over before giving up. Bounds the loop when
 // every record at the head of the archive is unpublishable.
 #define CRASH_PUBLISH_MAX_ATTEMPTS_PER_CYCLE 4
+// Unconfirmed publishes of a crash before leaving it for the next boot: a message that the broker
+// answers by closing the connection would otherwise drop the session every cycle, forever.
+#define CRASH_PUBLISH_MAX_FAILURES 5
 
 #define MQTT_OVERRIDE_KEEPALIVE 30 // 30 is the minimum value supported by AWS IoT Core (in seconds)
 
 #define MQTT_LOOP_INTERVAL 100 // Interval between two MQTT loop checks
 #define MQTT_LOG_DRAIN_BUDGET_MS 200 // Time per loop pass spent draining the cloud log queue
-#define MQTT_LOOP_INTERVAL_TUNNEL 10 // While a LAN tunnel session is open
+#define MQTT_LOOP_INTERVAL_BUSY 10 // While a LAN tunnel session is open or inbound messages are waiting
 #define MQTT_STOP_PUBLISH_BUDGET_MS 2500 // From the stop request to the end of the last publishes, inside TASK_STOPPING_TIMEOUT
 #define MQTT_STOP_PING_TIMEOUT_MS 1000 // Wait for the broker's answer before those publishes
 #define MQTT_STOP_CONFIRM_RESERVE_MS 300 // Of that time, kept for the broker to confirm them
@@ -159,6 +152,12 @@
 #define AWS_IOT_CORE_MQTT_PAYLOAD_MINIMUM_BILLABLE (5 * 1024) // This is the minimum billable size for AWS IoT Core, so it makes little sense to send smaller payloads
 #define AWS_IOT_CORE_MQTT_PAYLOAD_LIMIT (128 * 1024) // Limit of AWS
 #define MQTT_METER_PAYLOAD_THRESHOLD_MULTIPLIER 0.95 // Multiplier to avoid reaching exactly the limit
+#define MQTT_METER_PAYLOAD_BYTES (AWS_IOT_CORE_MQTT_PAYLOAD_MINIMUM_BILLABLE - 256) // The topic counts towards the billable size too
+#define MQTT_PACKET_OVERHEAD_BYTES 512 // Topic, packet header and heap bookkeeping of the client's copy of a payload
+#define MQTT_NO_MEMORY_RETRY_MS 5000
+#define MQTT_POINTS_MIN_PAYLOAD_BYTES 1024 // Below this a meter or grid message is not worth sending
+#define MQTT_POINT_MAX_BYTES 64 // Longest meter or grid point as JSON, with its separator
+#define MQTT_GRID_MAX_POINTS 1000 // Per message, about 8 minutes
 
 // Meter (power-only) publish cadence: shadow-configurable via the `system`
 // shadow (meter_publish_threshold_bytes / meter_publish_max_interval_ms), so

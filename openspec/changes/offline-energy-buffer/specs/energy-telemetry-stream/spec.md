@@ -1,7 +1,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Energy snapshot is read directly, not queued
-At each publish boundary, the device SHALL read current per-channel energy and voltage state directly rather than buffering intermediate values in a queue between boundaries. No new PSRAM-backed queue SHALL be introduced for energy data. The only exception is a minute boundary whose live snapshot could not be published: its active energy counters are kept in the flash-backed offline energy buffer and replayed later (see the offline-energy-buffer capability). Live snapshots SHALL never be delayed to wait for that replay.
+At each publish boundary, the device SHALL read current per-channel energy and voltage state directly rather than buffering intermediate values in a queue between boundaries. No new PSRAM-backed queue SHALL be introduced for energy data. The only exception is a minute boundary whose live snapshot could not be published, or that the broker did not confirm: its active energy counters are kept in the flash-backed offline energy buffer and replayed later (see the offline-energy-buffer capability). Live snapshots SHALL never be delayed to wait for that replay.
 
 #### Scenario: Snapshot reflects state at boundary time
 - **WHEN** the `:00` boundary triggers a publish

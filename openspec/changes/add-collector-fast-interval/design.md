@@ -24,7 +24,7 @@ The collector (add-lan-collector) schedules jobs in uptime seconds in the gatewa
 
 Considered and dropped (Jibril, 2026-11-11): a `publish_mode: on_change` job field with `heartbeat_s`, suppressing a step's part when the SHA-256 of its reply equals the last one sent. Not worth it:
 - Storing an unchanged value costs almost nothing. The only per-row cloud cost is Firehose to Iceberg, about $0.17-0.35 per million rows (each row billed as 5 KB); IoT rule, S3, SQS and Lambda are per message, and one message carries every register of a step. One point every 10 s is about 259k rows a month, $0.05-0.09; ten critical signals at 10 s stay under $1 a month per site. A constant value compresses to a few bytes in ClickHouse and S3.
-- It adds real risk: collector parts are QoS0, so a lost change part leaves a wrong state until the next heartbeat (which then needs a short heartbeat and a repeat count), and the device must invalidate its state on every failure, queue drop, wait, abandoned run, disconnect and apply. Every cloud reader (portal, alerts, analytics) would need forward-fill with a max age to tell "unchanged" from "device offline".
+- It adds real risk: a part dropped from a full ring during an outage leaves a wrong state until the next heartbeat (which then needs a short heartbeat and a repeat count), and the device must invalidate its state on every failure, queue drop, wait, abandoned run, disconnect and apply. Every cloud reader (portal, alerts, analytics) would need forward-fill with a max age to tell "unchanged" from "device offline".
 - If volume ever matters (many 10 s points on many sites), the lever is packing several rows per Firehose record in the decoder, not suppression on the device.
 
 ## Risks / Trade-offs

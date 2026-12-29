@@ -8,29 +8,20 @@
 // Pure, dependency-free sizing and retention rules for the on-flash crash
 // archive and for the single-message MQTT crash publish.
 //
-// Two ceilings shape the publish guard:
-//
-//  1. PubSubClient 2.8.0 builds the MQTT "remaining length" field through
-//     buildHeader(uint8_t, uint8_t*, uint16_t) while beginPublish() hands it a
-//     32-bit length. A payload at or above 64 KiB is therefore truncated
-//     modulo 2^16, the broker mis-frames the packet and the connection drops.
-//     That bites well before AWS IoT Core's documented 128 KB publish limit,
-//     so this - not the AWS limit - is what the guard is written against.
-//
-//  2. The coredump partition is 64 KB (partitions_esp32s3_n16r2.csv), so a raw
-//     dump can never exceed that and is gzipped before it reaches the archive.
-//     The guard exists to fail loudly if some future dump ever compresses
-//     badly, not because it is expected to be hit.
+// The publish guard is a PUBLISH packet of 64 KiB, half of AWS IoT Core's publish
+// limit. The coredump partition is 64 KB (partitions_esp32s3_n16r2.csv), so a raw
+// dump can never exceed that and is gzipped before it reaches the archive. The
+// guard exists to fail loudly if some future dump ever compresses badly, not
+// because it is expected to be hit.
 
 namespace CrashArchivePolicy {
 
 // Standard padded base64, excluding the null terminator.
 size_t base64EncodedSize(size_t rawSize);
 
-// Largest JSON payload publishable on a topic of `topicLength` characters
-// without tripping the remaining-length truncation described above. A PUBLISH
-// packet's remaining length is 2 + topicLength + payload and must stay within
-// 16 bits. Returns 0 when the topic alone leaves no room.
+// Largest JSON payload publishable on a topic of `topicLength` characters within
+// that guard. A PUBLISH packet's remaining length is 2 + topicLength + payload.
+// Returns 0 when the topic alone leaves no room.
 size_t maxPublishPayloadBytes(size_t topicLength);
 
 // True when a crash message carrying `compressedSize` bytes of gzipped core
