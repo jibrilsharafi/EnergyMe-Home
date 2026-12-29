@@ -1820,8 +1820,7 @@ namespace CustomServer
             return false;
         }
         
-        // Get content length from header
-        size_t contentLength = request->header("Content-Length").toInt();
+        size_t contentLength = request->contentLength();
         if (contentLength == 0) {
             LOG_ERROR("No Content-Length header found or empty file");
             _sendErrorResponse(request, HTTP_CODE_BAD_REQUEST, "Missing Content-Length header or empty file");

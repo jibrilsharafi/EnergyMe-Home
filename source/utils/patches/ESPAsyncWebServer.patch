@@ -72,7 +72,7 @@
 +// Answers with an error without running any middleware or handler.
 +void AsyncWebServerRequest::_refuse(int code) {
 +  _parseState = PARSE_REQ_END;  // whatever else arrives is ignored
-+  send(code);
++  send(_budget.isServerFull() ? 503 : code);
 +  _send();
 +}
 +
@@ -88,6 +88,15 @@
      int end = params.indexOf('&', start);
      if (end < 0) {
        end = params.length();
+@@ -343,7 +358,7 @@
+     _version = 1;
+   }
+ 
+-  _temp = asyncsrv::emptyString;
++  { String freed(std::move(_temp)); }  // an assignment would keep the buffer, as long as the URL
+   return true;
+ }
+ 
 @@ -365,6 +380,13 @@
        // useful for very specialized purposes.
        size_t curLen = std::min(_chunkSize - _chunkOffset, len - i);
@@ -102,7 +111,28 @@
        // On the final zero-length chunk, _chunkSize - _chunkOffset
        // will be zero, so we will call handleBody with a zero size,
        // marking the end of the data stream.
-@@ -782,6 +804,11 @@
+@@ -695,13 +717,18 @@
+         }
+       }
+     }
+-    _headers.emplace_back(std::move(header));
++    // A browser sends about 14 headers, 2 KB of internal RAM. Those the library needs were parsed above.
++    if (RequestBudget::keepsHeader(name.c_str())) {
++      _headers.emplace_back(std::move(header));
++    } else if (!name.equalsIgnoreCase(T_AUTH) && !name.equalsIgnoreCase(T_Host) && !name.equalsIgnoreCase(T_Content_Type)) {  // held above
++      _budget.drop(_temp.length());
++    }
+   }
+ #if defined(TARGET_RP2040) || defined(TARGET_RP2350) || defined(PICO_RP2040) || defined(PICO_RP2350) || defined(LIBRETINY) || defined(HOST)
+   // ArduinoCore-API does not have String::clear() method 8-()
+   _temp = asyncsrv::emptyString;
+ #else
+-  _temp.clear();
++  { String freed(std::move(_temp)); }  // clear() would keep the buffer, as long as the longest line so far
+ #endif
+   return true;
+ }
+@@ -782,6 +809,11 @@
      _itemType = asyncsrv::emptyString;
    }
  
@@ -114,7 +144,7 @@
    if (_multiParseState == WAIT_FOR_RETURN1) {
      if (data != '\r') {
        itemWriteByte(data);
-@@ -846,7 +873,7 @@
+@@ -846,7 +878,7 @@
            // in the upload handler to correctly handle multiple file uploads within the same request.
            // Example: Content-Disposition: form-data; name="fw"; filename="firmware.bin"
            // See: https://github.com/ESP32Async/ESPAsyncWebServer/discussions/328
@@ -123,7 +153,16 @@
              // add new parameters for this content-disposition
              _params.emplace_back(T_name, _itemName, true, true);
              _params.emplace_back(T_filename, _itemFilename, true, true);
-@@ -917,6 +944,10 @@
+@@ -863,7 +895,7 @@
+           if (_itemBuffer) {
+             free(_itemBuffer);
+           }
+-          _itemBuffer = (uint8_t *)malloc(RESPONSE_STREAM_BUFFER_SIZE);
++          _itemBuffer = (uint8_t *)ps_malloc(RESPONSE_STREAM_BUFFER_SIZE);  // in PSRAM as it is allocated before the login
+           if (_itemBuffer == NULL) {
+             async_ws_log_e("Failed to allocate");
+             _multiParseState = PARSE_ERROR;
+@@ -917,6 +949,10 @@
        _parseMultipartPostByte(data, last);
      } else if (_boundaryPosition == _boundary.length() - 1) {
        _multiParseState = DASH3_OR_RETURN2;

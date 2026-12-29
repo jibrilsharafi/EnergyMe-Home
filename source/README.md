@@ -236,7 +236,9 @@ FC03/FC04 function codes, register mapping for system info and measurements.
 HTTP Digest Authentication (RFC 7616) via ESPAsyncWebServer. Password stored in NVS, with length validation. Failed logins are rate-limited per IP. Local network only.
 
 **Request limits:**
-Enforced before the login is checked, on every request. One request can store at most 4 KB of request line, headers and form fields, and at most 64 headers and parameters in total. Over that the answer is `431` (request line or headers) or `413` (form fields). Uploaded files and JSON bodies are not counted: a JSON body has its own limit, 16 KB or less.
+Enforced before the login is checked. One request can send at most 4 KB of request line, headers and form fields, and each parameter counts 64 bytes more. Over that the answer is `431` (request line or headers) or `413` (form fields). Uploaded files and JSON bodies are not counted: a JSON body has its own limit, 16 KB or less.
+
+The first 1 KB a request holds is always accepted. Beyond that, all open requests share 6 KB: when it is used up the answer is `503` until some of them close. Headers the firmware does not use are dropped once read, so a browser or an API client with login holds about 0.5 KB and is not affected.
 
 **Default Credentials:**  
 Username: `admin` | Password: `energyme`
