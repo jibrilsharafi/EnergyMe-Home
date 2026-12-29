@@ -6,6 +6,8 @@
 
 #include <unity.h>
 #include <cstring>
+#include <initializer_list>
+
 #include "gateway_logic.h"
 
 using namespace GatewayLogic;
@@ -501,9 +503,37 @@ void run_gateway_template_tests(void);
 void run_gateway_stream_tests(void);
 void run_gateway_discovery_tests(void);
 
+void test_batch_ops() {
+    TEST_ASSERT_TRUE(parseOp("batch") == Op::BATCH);
+    TEST_ASSERT_EQUAL_STRING("batch", opName(Op::BATCH));
+    for (const char *op : {"ping", "http_request", "https_request", "tls_probe", "modbus_read", "modbus_write", "udp_send", "tcp_request",
+                           "wifi_scan", "discover", "udp_listen", "mdns_query"}) {
+        TEST_ASSERT_TRUE_MESSAGE(isBatchOp(parseOp(op)), op);
+    }
+    for (const char *op : {"batch", "net_scan", "secret_set", "secret_delete", "tunnel_open", "tunnel_close", "collector_status", "telnet"}) {
+        TEST_ASSERT_FALSE_MESSAGE(isBatchOp(parseOp(op)), op);
+    }
+    TEST_ASSERT_FALSE(isBatchOp(parseOp(nullptr)));
+}
+
+void test_batch_key() {
+    char key[BATCH_KEY_BUFFER];
+    TEST_ASSERT_TRUE(formatBatchKey(0, "status_code", key, sizeof(key)));
+    TEST_ASSERT_EQUAL_STRING("s0_status_code", key);
+    TEST_ASSERT_TRUE(formatBatchKey(BATCH_MAX_STEPS - 1, "body", key, sizeof(key)));
+    TEST_ASSERT_EQUAL_STRING("s7_body", key);
+    TEST_ASSERT_FALSE(formatBatchKey(0, nullptr, key, sizeof(key)));
+    TEST_ASSERT_FALSE(formatBatchKey(0, "", key, sizeof(key)));
+    TEST_ASSERT_FALSE(formatBatchKey(0, "a b", key, sizeof(key)));
+    TEST_ASSERT_FALSE(formatBatchKey(0, "abcdefghij", key, 13)); // 13 characters plus NUL
+    TEST_ASSERT_TRUE(formatBatchKey(0, "abcdefghij", key, 14));
+}
+
 int main(int, char **) {
     UNITY_BEGIN();
     RUN_TEST(test_parse_op_known_and_unknown);
+    RUN_TEST(test_batch_ops);
+    RUN_TEST(test_batch_key);
     RUN_TEST(test_parse_ipv4_valid);
     RUN_TEST(test_parse_ipv4_rejects_malformed);
     RUN_TEST(test_private_ranges_accepted);

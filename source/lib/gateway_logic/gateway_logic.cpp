@@ -3,6 +3,7 @@
 
 #include "gateway_logic.h"
 
+#include <cstdio>
 #include <cstring>
 
 namespace GatewayLogic {
@@ -33,6 +34,7 @@ constexpr OpEntry OPS[] = {
     {"discover", Op::DISCOVER},
     {"udp_listen", Op::UDP_LISTEN},
     {"mdns_query", Op::MDNS_QUERY},
+    {"batch", Op::BATCH},
 };
 
 void putU16(uint8_t *p, uint16_t v) {
@@ -59,6 +61,36 @@ const char *opName(Op op) {
         if (e.op == op) return e.name;
     }
     return "unknown";
+}
+
+bool isBatchOp(Op op) {
+    switch (op) {
+        case Op::PING:
+        case Op::HTTP_REQUEST:
+        case Op::HTTPS_REQUEST:
+        case Op::TLS_PROBE:
+        case Op::MODBUS_READ:
+        case Op::MODBUS_WRITE:
+        case Op::UDP_SEND:
+        case Op::TCP_REQUEST:
+        case Op::WIFI_SCAN:
+        case Op::DISCOVER:
+        case Op::UDP_LISTEN:
+        case Op::MDNS_QUERY:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool formatBatchKey(size_t step, const char *key, char *out, size_t cap) {
+    if (key == nullptr || key[0] == '\0') return false;
+    for (const char *p = key; *p; p++) {
+        bool valid = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '_' || *p == '-';
+        if (!valid) return false;
+    }
+    int written = snprintf(out, cap, "s%u_%s", static_cast<unsigned>(step), key);
+    return written > 0 && static_cast<size_t>(written) < cap;
 }
 
 bool parseIpv4(const char *text, uint8_t out[4]) {

@@ -204,6 +204,7 @@ TaskInfo getMaintenanceTaskInfo();
 
 // System restart and maintenance
 bool setRestartSystem(const char* reason, bool factoryReset = false);
+bool isRestartInProgress(); // True from the moment a restart is accepted
 
 // Firmware rollback: boot the passive OTA partition without a download (#237).
 // esp_app_desc_t.version is a frozen arduino-lib-builder constant on this
