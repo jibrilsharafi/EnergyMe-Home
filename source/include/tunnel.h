@@ -50,7 +50,6 @@
 #define TUNNEL_SID_BUFFER_SIZE (TunnelLogic::SID_LENGTH + 1)
 #define TUNNEL_IP_BUFFER_SIZE 16
 #define TUNNEL_MQTT_UPLINK_BUDGET 4       // Frames the MQTT task publishes per loop iteration
-#define TUNNEL_MQTT_RX_SPIN 8             // Extra loop() calls per iteration while tunnel frames are pending
 
 namespace Tunnel
 {

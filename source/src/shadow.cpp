@@ -79,8 +79,8 @@ static void _reportCollector(JsonDocument& doc) { Collector::reportToJson(doc["s
 static bool _applyCollector(JsonObjectConst delta, JsonObject reported) { return Collector::applyDelta(delta, reported); }
 
 // system shadow: transient (VERBOSE/DEBUG) mqtt_log_level auto-revert. The timer
-// callback (esp_timer task) only flips a flag; the MQTT task does the revert +
-// report (PubSubClient is single-task). _logLevelBaseline is the persisted level
+// callback (esp_timer task) only flips a flag; the MQTT task, which owns the
+// client, does the revert + report. _logLevelBaseline is the persisted level
 // to restore to.
 #define SHADOW_LOG_LEVEL_REVERT_INTERVAL_US (5ULL * 60ULL * 1000000ULL) // 5 min
 static esp_timer_handle_t _logLevelRevertTimer = nullptr;
@@ -637,7 +637,7 @@ static void _reportIssues(JsonDocument& doc) {
 // system shadow (writable): behavioural config + mqtt_log_level auto-revert
 // ============================================================================
 
-// esp_timer task: flag only. PubSubClient is single-task, so the MQTT task does
+// esp_timer task: flag only. The MQTT client belongs to the MQTT task, which does
 // the actual revert + report (in _checkSystemLogLevelRevert).
 static void _logLevelRevertCallback(void* arg) {
     (void)arg;

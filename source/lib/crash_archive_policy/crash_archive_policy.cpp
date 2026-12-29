@@ -7,9 +7,7 @@ namespace CrashArchivePolicy {
 
 namespace {
 
-// A PUBLISH packet's remaining length is encoded in at most 16 bits by
-// PubSubClient 2.8.0 (see the header for why), and covers the 2-byte topic
-// length prefix, the topic itself and the payload.
+// Covers the 2-byte topic length prefix, the topic itself and the payload
 const size_t MQTT_REMAINING_LENGTH_MAX = 65535;
 const size_t MQTT_TOPIC_LENGTH_PREFIX = 2;
 

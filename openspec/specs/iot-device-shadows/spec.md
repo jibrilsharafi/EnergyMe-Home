@@ -26,7 +26,7 @@ The device SHALL expose exactly these named shadows: `info`, `issues`, `wifi` as
 - **THEN** the device logs a warning and does not apply or persist anything
 
 ### Requirement: Delta apply is atomic-acked with desired-null
-On a writable-shadow delta the device SHALL apply each field, persist it, then publish a single combined `{state:{reported:{<applied>}, desired:{<field>:null}}}`. The `desired:<field>=null` removes the pending intent and that publish is the ack. Delta apply (blocking SPI/NVS work) SHALL run in the MQTT task body, never in the PubSubClient RX callback.
+On a writable-shadow delta the device SHALL apply each field, persist it, then publish a single combined `{state:{reported:{<applied>}, desired:{<field>:null}}}`. The `desired:<field>=null` removes the pending intent and that publish is the ack. Delta apply (blocking SPI/NVS work) SHALL run in the MQTT task body, never in the MQTT receive callback.
 
 #### Scenario: Field applied and intent cleared in one publish
 - **WHEN** a valid `system` delta sets a field

@@ -33,11 +33,10 @@
 #define GATEWAY_MDNS_QUERY_MS 3000               // ESPmDNS queryService() timeout
 #define GATEWAY_STATUS_DEBOUNCE_MS 2000          // info shadow report once the gateway status is stable this long
 #define GATEWAY_QUEUE_WAIT_MS 1000               // Task wakes this often to check for a stop request
-#define GATEWAY_SCAN_LIST_BUDGET 3500       // Serialized bytes per result list, so the response fits the 9 KB MQTT buffer
+#define GATEWAY_SCAN_LIST_BUDGET 3500       // Serialized bytes per result list
 // Serialized bytes of the step results of one batch; a value that does not fit is left out.
 #define GATEWAY_BATCH_RESULT_BUDGET (7 * 1024)
-// Decoded args. The inbound MQTT buffer (9 KB) is the real ceiling: 6 KB of
-// JSON is 8 KB once base64-encoded, plus the command envelope.
+// Decoded args
 #define GATEWAY_ARGS_MAX_BYTES (6 * 1024)
 
 namespace Gateway

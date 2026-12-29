@@ -1,0 +1,32 @@
+--- a/Packets/Packet.cpp
++++ b/Packets/Packet.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include "Packet.h"
+ 
++#include <esp_heap_caps.h>
++
+ namespace espMqttClientInternals {
+ 
+ #if EMC_USE_MEMPOOL
+@@ -309,19 +311,12 @@
+ 
+ 
+ bool Packet::_allocate(size_t remainingLength, bool check) {
+-  #if EMC_USE_MEMPOOL
+   (void) check;
+-  #else
+-  if (check && EMC_GET_FREE_MEMORY() < EMC_MIN_FREE_MEMORY) {
+-    emc_log_w("Packet buffer not allocated: low memory");
+-    return false;
+-  }
+-  #endif
+   _size = 1 + remainingLengthLength(remainingLength) + remainingLength;
+   #if EMC_USE_MEMPOOL
+   _data = reinterpret_cast<uint8_t*>(_memPool.malloc(_size));
+   #else
+-  _data = reinterpret_cast<uint8_t*>(malloc(_size));
++  _data = reinterpret_cast<uint8_t*>(heap_caps_malloc(_size, MALLOC_CAP_SPIRAM));
+   #endif
+   if (!_data) {
+     _size = 0;

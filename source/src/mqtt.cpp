@@ -41,9 +41,8 @@ namespace Mqtt
     // ================
     
     // MQTT client objects
-    static WiFiClientSecure _net;
-    static ProbedClient _probedNet(_net);
-    static PubSubClient _clientMqtt(_probedNet);
+    static espMqttClientInternals::ClientSecureSync _net;
+    static ReliableMqtt _clientMqtt(_net); // The MQTT task's; the OTA tasks only publish their job status
     static PublishMqtt _publishMqtt;
 
     // FreeRTOS queues
@@ -99,7 +98,7 @@ namespace Mqtt
 #endif
 
     // Connection state fact for the issue registry, updated once per task loop
-    // (the registry tick must not call _clientMqtt.connected() cross-task)
+    // (the registry tick must not call _clientMqtt.online(): it would wait for a whole connect in progress)
     static volatile bool _lastConnectedState = false;
 
     // Last publish timestamps
@@ -113,7 +112,7 @@ namespace Mqtt
     // Next energy publish deadline (unix seconds, wall-clock aligned); 0 = not yet scheduled
     static uint64_t _nextEnergyPublishUnixSecond = 0;
     static uint64_t _nextCloudClockCheckMillis = 0; // 0: due now
-    // Boundary of the last energy snapshot that reached the broker
+    // Boundary of the last energy snapshot handed to the MQTT client, and so of the one in flight
     static uint64_t _lastLiveEnergyBoundaryUnixSecond = 0;
 
     // Offline energy capture runs in every connection state on its own boundary
@@ -126,14 +125,14 @@ namespace Mqtt
     static uint32_t _heldCaptureGeneration = 0; // Buffer generation at snapshot: a clear in between discards it
     static uint64_t _lastOfflineReplayMillis = 0;
 
-    // QoS 0 energy publishes awaiting the PINGRESP that proves the broker read them
-    struct PendingDelivery {
-        bool active = false;
-        MqttDeliveryProbe::Ticket ticket;
-        uint64_t sentMillis = 0;
-    };
-    static PendingDelivery _replayDelivery;
-    static PendingDelivery _heldCaptureDelivery; // The held minute went out live: kept until confirmed
+    // Publishes sent at QoS 1, one at a time: the next waits for the broker to confirm the last.
+    // Logs, alarms and the shadow, command, job and tunnel messages go out at once at QoS 0.
+    enum class Reliable : uint8_t { Meter, Grid, Energy, EnergyReplay, SystemDynamic, Statistics, Crash, Collector };
+    static Reliable _lastReliable = Reliable::Meter; // The one in flight, or whose outcome is still to be taken
+    static char _crashInFlight[CRASH_ARCHIVE_NAME_BUFFER_SIZE];
+    static uint32_t _crashPublishFailures = 0;
+    static uint32_t _replayFailures = 0; // In a row
+    static uint64_t _reliableRetryAtMs = 0; // After a publish that found no memory
 
     // Configuration
     static bool _cloudServicesEnabled = DEFAULT_CLOUD_SERVICES_ENABLED;
@@ -161,8 +160,9 @@ namespace Mqtt
 
     // Task variables
     static TaskHandle_t _taskHandle = nullptr;
-    static bool _lastPacketWasTunnel = false; // set by the RX callback's tunnel branch
-    static bool _taskShouldRun = false;
+    static portMUX_TYPE _taskLock = portMUX_INITIALIZER_UNLOCKED; // For the handle and the two below
+    static volatile bool _taskStopRequested = false;
+    static volatile bool _taskStartAgain = false; // Started again before the stop was complete
     static uint64_t _lastDataDeadlineMs = 0; // Set by stop() before a restart; 0 when the task stops for good (cloud switched off)
 
     // AWS IoT Jobs OTA task (global to ensure they work and do not get dereferenced)
@@ -259,7 +259,9 @@ namespace Mqtt
     // Task management
     static void _startTask();
     static void _stopTask();
+    static void _resetTaskState();
     static void _mqttTask(void *parameter);
+    static void _mqttTaskPass();
 
     // Topic management
     static void _constructMqttTopicReservedThings(const char* finalTopic, char* topicBuffer, size_t topicBufferSize);
@@ -283,7 +285,7 @@ namespace Mqtt
     static void _subscribeIotCommands();
 
     // Subscription callback handler
-    static void _subscribeCallback(const char* topic, byte *payload, uint32_t length);
+    static void _subscribeCallback(const char* topic, const uint8_t* payload, size_t length);
     static void _handleCommandExecution(const char* topic, const char* message);
     static void _publishCommandStatus(const char* executionId, const char* status, const char* reasonCode, const char* reasonDescription);
     static void _queueCommand(const char* topic, const char* payload);
@@ -335,9 +337,7 @@ namespace Mqtt
     static void _checkIfPublishEnergyNeeded();
     static void _checkOfflineEnergyCapture(bool connected);
     static void _checkOfflineEnergyReplay();
-    static void _awaitDelivery(PendingDelivery& delivery);
     static void _flushHeldCapture();
-    static void _checkHeldCaptureDelivery();
     static void _checkCloudOutageRestart(bool linkUp, bool connected);
     static void _checkIfPublishSystemDynamicNeeded();
     static void _checkIfPublishStatisticsNeeded();
@@ -359,12 +359,16 @@ namespace Mqtt
     static bool _setCertificatesFromPreferences();
     static bool _setupMqttWithDeviceCertificates();
     static bool _connectMqtt();
-    static bool _publishJsonStreaming(JsonDocument &jsonDocument, const char* topic, bool retain = false);
+    static uint8_t* _serializePayload(JsonDocument &jsonDocument, size_t* length);
+    static bool _publishJson(JsonDocument &jsonDocument, const char* topic, bool retain = false);
+    static bool _readyForReliable();
+    static uint8_t* _allocatePointsPayload(size_t* capacity);
+    static bool _publishReliable(Reliable kind, const char* topic, uint8_t* payload, size_t length);
+    static bool _publishJsonReliable(Reliable kind, JsonDocument &jsonDocument, const char* topic);
+    static void _settleReliable();
 
     // Queue processing and streaming
     static void _processLogQueue(uint32_t budgetMs);
-    static bool _publishMeterStreaming();
-    static bool _publishMeterJson();
     static bool _publishOtaJobsRequestJson();
     static void _publishCloudClockCheck();
     
@@ -397,13 +401,12 @@ namespace Mqtt
         }
 
         // Static and permanent config
-        if (!_clientMqtt.setBufferSize(MQTT_BUFFER_SIZE)) {
-            LOG_ERROR("Failed to allocate %d-byte MQTT buffer; cloud connection may be unstable", MQTT_BUFFER_SIZE);
-        }
-        LOG_DEBUG("MQTT buffer set to %d bytes; free internal heap now %u bytes", MQTT_BUFFER_SIZE, (unsigned)ESP.getFreeHeap());
-        _clientMqtt.setKeepAlive(MQTT_OVERRIDE_KEEPALIVE);
-        _clientMqtt.setServer(AWS_IOT_CORE_ENDPOINT, AWS_IOT_CORE_PORT);
-        _clientMqtt.setCallback(_subscribeCallback);
+        ReliableMqtt::Limits limits;
+        limits.maxInboundBytes = MQTT_MAX_INBOUND_BYTES;
+        _clientMqtt.setLimits(limits);
+        _clientMqtt.begin(AWS_IOT_CORE_ENDPOINT, AWS_IOT_CORE_PORT, DEVICE_ID, MQTT_OVERRIDE_KEEPALIVE);
+        // Tunnel frames are many and binary: copied straight into the tunnel's own pool
+        _clientMqtt.onFastInbound(Tunnel::pushDownlink);
 
         _setupTopics();
         _loadConfigFromPreferences();
@@ -475,7 +478,8 @@ namespace Mqtt
     {
         LOG_DEBUG("Stopping MQTT client...");
         _lastDataDeadlineMs = millis64() + MQTT_STOP_PUBLISH_BUDGET_MS;
-        _stopTask();
+        stopTaskGracefully(&_taskHandle, "MQTT task");
+        _flushHeldCapture(); // Still there if the task was deleted while blocked in a write
         
         // Queues and the config mutex are kept: other tasks (pushLog from any LOG_*, web handlers
         // via setCloudServicesEnabled) can still reach them during the restart sequence, and
@@ -587,7 +591,7 @@ namespace Mqtt
         
         // Filter out logs from MQTT publishing functions to prevent infinite loops
         if (strstr(entry.function, "_publishLog") != nullptr ||
-            strstr(entry.function, "_publishJsonStreaming") != nullptr
+            strstr(entry.function, "_publishJson") != nullptr
         ) {
             return; // Skip logs from MQTT publishing functions
         }
@@ -668,11 +672,11 @@ namespace Mqtt
     }
 
     // True once the broker session is known dead. Logs one WARNING per lost session (the flag is
-    // re-armed on the next successful connect). Deliberately not called from _publishJsonStreaming
+    // re-armed on the next successful connect). Deliberately not called from _publishJson*
     // or _publishLog: pushLog() drops their lines from the cloud queue, and this reason should
     // reach the cloud once the session is back.
     static bool _cloudSessionLost(const char* what) {
-        if (_clientMqtt.connected()) return false;
+        if (_clientMqtt.online()) return false;
         if (!_sessionLossLogged) {
             _sessionLossLogged = true;
             int32_t state = _clientMqtt.state();
@@ -688,7 +692,7 @@ namespace Mqtt
     bool publishReservedThings(JsonDocument& jsonDocument, const char* finalTopic, bool retain) {
         char topic[MQTT_TOPIC_BUFFER_SIZE];
         _constructMqttTopicReservedThings(finalTopic, topic, sizeof(topic));
-        return _publishJsonStreaming(jsonDocument, topic, retain);
+        return _publishJson(jsonDocument, topic, retain);
     }
 
     int getMqttLogLevel() { return _mqttLogLevelInt; }
@@ -1144,7 +1148,11 @@ namespace Mqtt
 
     static void _startTask()
     {
-        if (_taskHandle != nullptr) {
+        portENTER_CRITICAL(&_taskLock);
+        bool running = _taskHandle != nullptr;
+        _taskStartAgain = running && _taskStopRequested;
+        portEXIT_CRITICAL(&_taskLock);
+        if (running) {
             LOG_DEBUG("MQTT task is already running");
             return;
         }
@@ -1160,18 +1168,6 @@ namespace Mqtt
             LOG_ERROR("Failed to initialize MQTT meter queue");
             return;
         }
-
-        _nextMqttConnectionAttemptMillis = 0;
-        _mqttConnectionAttempt = 0;
-        _cloudOutageLinkUpMillis = 0;
-        _lastOutageTickMillis = millis64();
-        _cloudOutageRestartRequested = false;
-
-        // A minute held from before a stop (cloud disabled, buffer cleared) must not be written back
-        _nextOfflineCaptureUnixSecond = 0;
-        _heldCaptureCount = 0;
-        _heldCaptureDelivery.active = false;
-        _replayDelivery.active = false;
 
         LOG_DEBUG("Starting MQTT task with %d bytes stack", MQTT_TASK_STACK_SIZE);
 
@@ -1189,56 +1185,88 @@ namespace Mqtt
         }
     }
 
-    static void _stopTask() { 
-        stopTaskGracefully(&_taskHandle, "MQTT task"); 
+    // Waits for the usual quick end, but never deletes the task: blocked in a connect or in a write it
+    // holds the MQTT client, which would then stay locked until a reboot. It ends once that returns.
+    static void _stopTask() {
+        portENTER_CRITICAL(&_taskLock);
+        _taskStopRequested = _taskHandle != nullptr;
+        _taskStartAgain = false;
+        portEXIT_CRITICAL(&_taskLock);
+        for (uint32_t waitedMs = 0; _taskHandle != nullptr && waitedMs < TASK_STOPPING_TIMEOUT; waitedMs += TASK_STOPPING_CHECK_INTERVAL) {
+            delay(TASK_STOPPING_CHECK_INTERVAL);
+        }
+        if (_taskHandle != nullptr) LOG_INFO("MQTT task still busy, it ends on its own");
+    }
+
+    static void _resetTaskState() {
+        _nextMqttConnectionAttemptMillis = 0;
+        _mqttConnectionAttempt = 0;
+        _cloudOutageLinkUpMillis = 0;
+        _lastOutageTickMillis = millis64();
+        _cloudOutageRestartRequested = false;
+        _reliableRetryAtMs = 0;
+
+        // A minute held from before a stop (cloud disabled, buffer cleared) must not be written back
+        _nextOfflineCaptureUnixSecond = 0;
+        _heldCaptureCount = 0;
     }
 
     static void _mqttTask(void *parameter)
     {
         LOG_DEBUG("MQTT task started");
-        
-        _taskShouldRun = true;
 
-        while (_taskShouldRun)
-        {
-            TASK_HEARTBEAT(_mqttHeartbeat);
+        bool ended = false;
+        while (!ended) {
+            _resetTaskState();
+            while (!_taskStopRequested) _mqttTaskPass();
 
-            bool connectedNow = false;
-            bool linkUp = CustomNet::isFullyConnected();
-            if (linkUp) {
-                if (_clientMqtt.connected()) {
-                    connectedNow = true;
-                    _lastConnectedState = true; // before the pass: a long first pass after a reconnect is not an outage
-                    _handleConnectedState();
-                } else {
-                    _handleConnecting();
-                }
-            }
-            _lastConnectedState = connectedNow;
-            Tunnel::setCloudConnected(connectedNow);
-            if (!connectedNow) Collector::setCloudConnected(false); // link or TCP gone between loops; true comes from _handleConnectedState
-            _checkOfflineEnergyCapture(connectedNow);
-            _checkCloudOutageRestart(linkUp, connectedNow);
+            _flushHeldCapture(); // An unconfirmed live minute must survive the restart, so before anything that can block
+            if (_lastDataDeadlineMs > 0) _publishLastData();
+            _clientMqtt.reset();
+            _lastConnectedState = false;
+            Tunnel::setCloudConnected(false); // cloud services off: the tunnel's reconnect grace starts now
+            Collector::setCloudConnected(false);
+            LOG_DEBUG("MQTT task stopping");
 
-            // Wake early on notification (e.g. pushAlarm's requestImmediatePublish)
-            // instead of waiting the full interval. Only the shutdown bit stops the task.
-            uint32_t notifiedBits = 0;
-            // 10 ms while a tunnel session is open, so frames do not wait a full interval.
-            xTaskNotifyWait(0, ULONG_MAX, &notifiedBits,
-                            pdMS_TO_TICKS(Tunnel::isActive() ? MQTT_LOOP_INTERVAL_TUNNEL : MQTT_LOOP_INTERVAL));
-
-            if (notifiedBits & TASK_NOTIFY_SHUTDOWN_BIT) _taskShouldRun = false;
+            portENTER_CRITICAL(&_taskLock);
+            ended = !_taskStartAgain;
+            _taskStartAgain = false;
+            _taskStopRequested = false;
+            if (ended) _taskHandle = nullptr;
+            portEXIT_CRITICAL(&_taskLock);
         }
-
-        _flushHeldCapture(); // An unconfirmed live minute must survive the restart, so before anything that can block
-        if (_lastDataDeadlineMs > 0) _publishLastData();
-        _clientMqtt.disconnect();
-        _lastConnectedState = false;
-        Tunnel::setCloudConnected(false); // cloud services off: the tunnel's reconnect grace starts now
-        Collector::setCloudConnected(false);
-        LOG_DEBUG("MQTT task stopping");
-        _taskHandle = nullptr;
         vTaskDelete(nullptr);
+    }
+
+    static void _mqttTaskPass()
+    {
+        TASK_HEARTBEAT(_mqttHeartbeat);
+
+        bool connectedNow = false;
+        bool linkUp = CustomNet::isFullyConnected();
+        if (linkUp) {
+            if (_clientMqtt.online()) {
+                connectedNow = true;
+                _lastConnectedState = true; // before the pass: a long first pass after a reconnect is not an outage
+                _handleConnectedState();
+            } else {
+                _handleConnecting();
+            }
+        }
+        if (_taskStopRequested) return; // Cloud switched off during the connect: no minute of after that is captured
+        _lastConnectedState = connectedNow;
+        Tunnel::setCloudConnected(connectedNow);
+        if (!connectedNow) Collector::setCloudConnected(false); // link or TCP gone between loops; true comes from _handleConnectedState
+        _checkOfflineEnergyCapture(connectedNow);
+        _checkCloudOutageRestart(linkUp, connectedNow);
+
+        // Wake early on notification (e.g. pushAlarm's requestImmediatePublish)
+        // instead of waiting the full interval.
+        uint32_t notifiedBits = 0;
+        xTaskNotifyWait(0, ULONG_MAX, &notifiedBits,
+                        pdMS_TO_TICKS(Tunnel::isActive() || _clientMqtt.hasInbound() ? MQTT_LOOP_INTERVAL_BUSY : MQTT_LOOP_INTERVAL));
+
+        if (notifiedBits & TASK_NOTIFY_SHUTDOWN_BIT) _taskStopRequested = true;
     }
 
     // Topic management
@@ -1406,31 +1434,13 @@ namespace Mqtt
     // Subscription callback handler
     // =============================
 
-    static void _subscribeCallback(const char* topic, byte *payload, uint32_t length)
+    static void _subscribeCallback(const char* topic, const uint8_t* payload, size_t length)
     {
-        // Tunnel frames are binary: copied straight into the tunnel's PSRAM pool,
-        // never through the text buffer below (which would cut them at a NUL).
-        // No log, no publish, no allocation on this path.
-        if (Tunnel::pushDownlink(topic, payload, length)) {
-            _lastPacketWasTunnel = true;
+        if (payload == nullptr) {
+            LOG_WARNING("MQTT message from topic %s ignored: %zu bytes, limit %u or no memory", topic, length, MQTT_MAX_INBOUND_BYTES);
             return;
         }
-
-        // Allocate message buffer in PSRAM to save stack memory
-        char *message = (char*)ps_malloc(MQTT_SUBSCRIBE_MESSAGE_BUFFER_SIZE);
-        if (!message) {
-            LOG_ERROR("Failed to allocate subscribe message buffer in PSRAM");
-            return;
-        }
-        
-        // Ensure we don't exceed buffer bounds
-        uint32_t maxLength = MQTT_SUBSCRIBE_MESSAGE_BUFFER_SIZE - 1; // Reserve space for null terminator
-        if (length > maxLength) {
-            LOG_WARNING("MQTT message from topic %s too large (%u bytes), truncating to %u", topic, length, maxLength);
-            length = maxLength;
-        }
-        
-        snprintf(message, MQTT_SUBSCRIBE_MESSAGE_BUFFER_SIZE, "%.*s", (int)length, (char*)payload);
+        const char* message = (const char*)payload; // NUL-terminated by the client
 
         LOG_DEBUG("Received MQTT message from %s", topic);
 
@@ -1448,9 +1458,6 @@ namespace Mqtt
         }
         else if (strstr(topic, MQTT_TOPIC_SUBSCRIBE_JOBS)) _handleAwsIotJobMessage(message, topic);
         else LOG_WARNING("Unknown MQTT topic received: %s", topic);
-        
-        // Clean up PSRAM allocation
-        free(message);
     }
 
     // AWS IoT Commands (transient operations)
@@ -1471,7 +1478,7 @@ namespace Mqtt
             if (reasonDescription != nullptr) doc["statusReason"]["reasonDescription"] = reasonDescription;
         }
 
-        if (_publishJsonStreaming(doc, topic)) LOG_DEBUG("Command %s status '%s' published", executionId, status);
+        if (_publishJson(doc, topic)) LOG_DEBUG("Command %s status '%s' published", executionId, status);
         else LOG_WARNING("Failed to publish command %s status '%s'", executionId, status);
     }
 
@@ -1726,8 +1733,10 @@ namespace Mqtt
         }
         char topic[MQTT_TOPIC_BUFFER_SIZE];
         _constructCommandTopic(executionId, "response/json", topic, sizeof(topic));
-        if (!_publishJsonStreaming(response, topic)) LOG_WARNING("Failed to publish collector_status %s", executionId);
+        if (!_publishJson(response, topic)) LOG_WARNING("Failed to publish collector_status %s", executionId);
     }
+
+    static constexpr size_t COLLECTOR_HEADER_TS_BYTES = 32; // Room for a back-filled `ts`, terminator included
 
     // A queued `ts: null` header gets the reply time back-filled from `up` once
     // the clock is synchronised (`bootUnixMs`: Unix ms at uptime 0, 0 while unknown).
@@ -1749,42 +1758,42 @@ namespace Mqtt
         return n > 0 && (size_t)n < cap ? (size_t)n : 0;
     }
 
-    // Streams one collector message (header line, newline, bytes per part)
-    // straight from the pinned PSRAM parts.
+    // Sends one collector message (header line, newline, bytes per part).
     static bool _publishCollectorMessage(const Collector::Message& message, void* context) {
         (void)context;
-        static char header[CollectorLogic::PART_HEADER_MAX + 32];
         char finalTopic[sizeof(MQTT_TOPIC_COLLECTOR) + 1 + CollectorLogic::SOURCE_ID_MAX + 1];
         char topic[MQTT_TOPIC_BUFFER_SIZE];
         snprintf(finalTopic, sizeof(finalTopic), "%s/%s", MQTT_TOPIC_COLLECTOR, message.sourceId);
         _constructMqttTopicWithRule(_selectByProduct(AWS_IOT_CORE_RULE_COLLECTOR_HOME, AWS_IOT_CORE_RULE_COLLECTOR_HOMEPRO), finalTopic, topic,
                                     sizeof(topic));
-        // Read once, so both passes below produce the same header bytes.
-        uint64_t bootUnixMs = CustomTime::isTimeSynched() ? CustomTime::getUnixTimeMilliseconds() - millis64() : 0;
-        size_t total = 0;
-        for (size_t i = 0; i < message.count; i++) {
-            size_t h = _collectorHeader(message.parts[i], message.headerLength[i], bootUnixMs, header, sizeof(header));
-            if (h == 0) return false;
-            total += h + message.partBytes[i] - message.headerLength[i];
-        }
-        if (!_clientMqtt.connected() || !_clientMqtt.beginPublish(topic, total, false)) {
-            statistics.mqttMessagesPublishedError++;
+        size_t capacity = 0;
+        for (size_t i = 0; i < message.count; i++) capacity += message.partBytes[i] + COLLECTOR_HEADER_TS_BYTES;
+        uint8_t* payload = (uint8_t*)ps_malloc(capacity);
+        if (payload == nullptr) {
+            LOG_WARNING("No memory for a collector message of %zu bytes", capacity);
             return false;
         }
-        size_t written = 0;
+        uint64_t bootUnixMs = CustomTime::isTimeSynched() ? CustomTime::getUnixTimeMilliseconds() - millis64() : 0;
+        size_t length = 0;
         for (size_t i = 0; i < message.count; i++) {
-            size_t h = _collectorHeader(message.parts[i], message.headerLength[i], bootUnixMs, header, sizeof(header));
-            written += _clientMqtt.write((const uint8_t*)header, h);
+            size_t h = _collectorHeader(message.parts[i], message.headerLength[i], bootUnixMs, (char*)payload + length,
+                                        message.headerLength[i] + COLLECTOR_HEADER_TS_BYTES);
+            if (h == 0) {
+                free(payload);
+                return false;
+            }
+            length += h;
             // The newline and the payload follow the header in the part record.
-            written += _clientMqtt.write(message.parts[i] + message.headerLength[i], message.partBytes[i] - message.headerLength[i]);
+            size_t rest = message.partBytes[i] - message.headerLength[i];
+            memcpy(payload + length, message.parts[i] + message.headerLength[i], rest);
+            length += rest;
         }
-        bool ok = _clientMqtt.endPublish() && written == total;
-        if (ok) statistics.mqttMessagesPublished++;
-        else statistics.mqttMessagesPublishedError++;
-        return ok;
+        return _publishReliable(Reliable::Collector, topic, payload, length);
     }
 
-    static void _serviceCollector() { Collector::drain(_publishCollectorMessage, nullptr); }
+    static void _serviceCollector() {
+        if (_readyForReliable()) Collector::drain(_publishCollectorMessage, nullptr);
+    }
 
     // LAN tunnel (openspec capability: lan-tunnel). tunnel_open keeps its command
     // IN_PROGRESS for the whole session; its terminal status comes from
@@ -1830,8 +1839,7 @@ namespace Mqtt
         _publishCommandStatus(executionId, status, reasonCode, description);
     }
 
-    // Publishes queued uplink frames (budgeted, QoS0, binary overload: the
-    // const char* one would stop at the first NUL), then the session's terminal
+    // Publishes queued uplink frames (budgeted, QoS0), then the session's terminal
     // status once the tunnel task has closed it and every frame is out.
     static void _serviceTunnel() {
         if (!Tunnel::isActive()) return;
@@ -1839,7 +1847,7 @@ namespace Mqtt
         const uint8_t* frame = nullptr;
         size_t length = 0;
         for (int i = 0; i < TUNNEL_MQTT_UPLINK_BUDGET && Tunnel::takeUplink(&frame, &length); i++) {
-            _clientMqtt.publish(topic, frame, (unsigned int)length, false); // a failed publish is resent by the ARQ
+            _clientMqtt.publish(topic, frame, length); // a failed publish is resent by the ARQ
             Tunnel::releaseUplink();
         }
 
@@ -1866,7 +1874,7 @@ namespace Mqtt
         free(responseJson);
         char topic[MQTT_TOPIC_BUFFER_SIZE];
         _constructCommandTopic(executionId, "response/json", topic, sizeof(topic));
-        if (_publishJsonStreaming(doc, topic)) LOG_DEBUG("Command response %s published", executionId);
+        if (_publishJson(doc, topic)) LOG_DEBUG("Command response %s published", executionId);
         else LOG_WARNING("Failed to publish command response %s", executionId);
     }
 
@@ -1901,10 +1909,8 @@ namespace Mqtt
     // inject copy the request out + stash it here; the MQTT task body drains it
     // through _handleCommandExecution. So the apply (per-channel NVS writes, up to
     // ~1 s) and the status publishes run in the task body, NEVER inside the
-    // PubSubClient callback - same rule as shadow deltas (#138). Publishing inside
-    // the callback would also reuse PubSubClient's single buffer and corrupt the
-    // QoS1 PUBACK it writes right after the callback returns. Single slot is safe:
-    // loop() delivers one PUBLISH per call and we drain every iteration. Overwrite
+    // callback - same rule as shadow deltas (#138). Single slot is safe:
+    // dispatchInbound() hands over one message and we drain every iteration. Overwrite
     // is warned, never silent, so a dropped command is always visible.
     static char* _pendingCmdTopic = nullptr;
     static char* _pendingCmdPayload = nullptr;
@@ -1970,8 +1976,8 @@ namespace Mqtt
     // unreachable firmware URL can exercise the download retry schedule without
     // minting a real job. Staged rather than handled inline for the same reason as
     // the command inject above: the caller is the web server task, and
-    // _handleSingleJobExecution publishes IN_PROGRESS on the shared, unsynchronised
-    // PubSubClient. Its own slot, so a job and a command cannot evict each other.
+    // _handleSingleJobExecution publishes IN_PROGRESS, which can block on the network.
+    // Its own slot, so a job and a command cannot evict each other.
     static char* _pendingJobPayload = nullptr;
 
     void injectJobExecution(const char* payload) {
@@ -2798,6 +2804,34 @@ namespace Mqtt
     // Publishing functions
     // ====================
 
+    static bool _readyForReliable() { return millis64() >= _reliableRetryAtMs && _clientMqtt.readyForReliable(); }
+
+    // Points taken out of their queue have no other copy, so this also checks that the client will
+    // have room for its own copy of the message. Lowers `capacity` if memory is short: a long backlog
+    // must not hold back the smaller messages after it.
+    static uint8_t* _allocatePointsPayload(size_t* capacity) {
+        do {
+            uint8_t* payload = (uint8_t*)ps_malloc(*capacity);
+            void* clientCopy = ps_malloc(*capacity + MQTT_PACKET_OVERHEAD_BYTES);
+            bool enough = payload != nullptr && clientCopy != nullptr;
+            free(clientCopy);
+            if (enough) return payload;
+            free(payload);
+            *capacity /= 2;
+        } while (*capacity >= MQTT_POINTS_MIN_PAYLOAD_BYTES);
+        _reliableRetryAtMs = millis64() + MQTT_NO_MEMORY_RETRY_MS;
+        LOG_ERROR("No memory for a message, keeping its points queued");
+        return nullptr;
+    }
+
+    // Appends `element` and its ',' to the array text in `payload`. Building the text directly keeps
+    // a large queue from needing a JSON document several times its size.
+    static size_t _appendElement(uint8_t* payload, size_t used, size_t capacity, const JsonDocument& element) {
+        used += serializeJson(element, (char*)payload + used, capacity - used);
+        payload[used++] = ',';
+        return used;
+    }
+
     static void _publishMeter() {
         // Power-only topic: nothing to publish unless the queue has entries
         // and power data is enabled (voltage/energy moved to _publishEnergy()).
@@ -2815,40 +2849,73 @@ namespace Mqtt
             return;
         }
 
-        // Any error is already logged in _publishMeterJson()
-        if (_publishMeterJson()) _lastMillisMeterPublished = millis64();
+        size_t capacity = MQTT_METER_PAYLOAD_BYTES;
+        uint8_t* payload = _allocatePointsPayload(&capacity);
+        if (payload == nullptr) return;
+
+        // Power-only: bare array of [unixTimeMs, channel, activePower, powerFactor] points.
+        // Deliberately fixed at ~5 KB, independent of _meterPublishThresholdBytes: the threshold
+        // only decides WHEN to publish, never how big one message gets. IoT Core bills Basic
+        // Ingest rules and actions per 5 KB block, so one 50 KB message costs the same as ten
+        // 5 KB ones and bigger messages would only add latency and widen the data lost on a
+        // reboot. Consequence: a threshold above ~5 KB has no cost benefit (decided 2026-10-11).
+        SpiRamAllocator allocator;
+        JsonDocument point(&allocator);
+        PayloadMeter payloadMeter;
+        size_t length = 0;
+        payload[length++] = '[';
+        while (length + MQTT_POINT_MAX_BYTES <= capacity && xQueueReceive(_meterQueue, &payloadMeter, 0) == pdTRUE) {
+            point.clear();
+            point.add(payloadMeter.unixTimeMs);
+            point.add(payloadMeter.channel);
+            point.add(roundToDecimals(payloadMeter.activePower, POWER_DECIMALS));
+            point.add(roundToDecimals(payloadMeter.powerFactor, POWER_FACTOR_DECIMALS));
+            length = _appendElement(payload, length, capacity, point);
+        }
+        if (length == 1) { // Emptied meanwhile by discardQueuedMeasurements()
+            free(payload);
+            return;
+        }
+        payload[length - 1] = ']';
+
+        LOG_DEBUG("Publishing meter data | Size: %zu bytes | Remaining in queue: %u", length, uxQueueMessagesWaiting(_meterQueue));
+        if (!_publishReliable(Reliable::Meter, _mqttTopicMeter, payload, length)) return;
+        _publishMqtt.meter = false;
+        _lastMillisMeterPublished = millis64();
     }
     
     static void _publishGrid() {
-        if (_gridQueue == nullptr || uxQueueMessagesWaiting(_gridQueue) == 0) return;
+        UBaseType_t queueSize = _gridQueue ? uxQueueMessagesWaiting(_gridQueue) : 0;
+        if (queueSize == 0) return;
+
+        size_t capacity = min((size_t)queueSize, (size_t)MQTT_GRID_MAX_POINTS) * MQTT_POINT_MAX_BYTES + 1;
+        uint8_t* payload = _allocatePointsPayload(&capacity);
+        if (payload == nullptr) return;
 
         // Bare top-level array of [t, f, v] triplets (cross-repo contract v1),
-        // FIFO-drained so the array is sorted; gaps stay explicit
+        // FIFO-drained so the array is sorted; gaps stay explicit.
+        // What does not fit ships at the next aligned boundary.
         SpiRamAllocator allocator;
-        JsonDocument doc(&allocator);
-        JsonArray points = doc.to<JsonArray>();
-
+        JsonDocument triplet(&allocator);
         PayloadGridPoint point;
-        uint32_t loops = 0;
-        // Running size of the array: '[' plus each element and its ',' or ']'. Re-measuring the
-        // whole document per point was quadratic and, with a full queue after a long cloud
-        // outage, kept mqtt_task busy past the task watchdog.
-        size_t payloadBytes = 1;
-        while (loops < MAX_LOOP_ITERATIONS && xQueueReceive(_gridQueue, &point, 0) == pdTRUE) { // Cap first: a point received past it would be dropped
-            loops++;
-            JsonArray triplet = points.add<JsonArray>();
+        size_t length = 0;
+        payload[length++] = '[';
+        while (length + MQTT_POINT_MAX_BYTES <= capacity && xQueueReceive(_gridQueue, &point, 0) == pdTRUE) {
+            triplet.clear();
             triplet.add(point.unixTimeMs);
             triplet.add(roundToDecimals(point.frequency, MQTT_GRID_FREQUENCY_PAYLOAD_DECIMALS));
             triplet.add(roundToDecimals(point.voltage, MQTT_GRID_VOLTAGE_PAYLOAD_DECIMALS));
-
-            payloadBytes += measureJson(triplet) + 1;
-            if (payloadBytes > AWS_IOT_CORE_MQTT_PAYLOAD_LIMIT * MQTT_METER_PAYLOAD_THRESHOLD_MULTIPLIER) break; // Remainder ships at the next aligned boundary
+            length = _appendElement(payload, length, capacity, triplet);
         }
-
-        if (_publishJsonStreaming(doc, _mqttTopicGrid)) {
-            _publishMqtt.grid = false;
-            _nextGridPublishUnixSecond = MqttGridSchedule::nextAlignedBoundarySeconds(CustomTime::getUnixTime(), MQTT_GRID_PUBLISH_ALIGN_SECONDS);
+        if (length == 1) {
+            free(payload);
+            return;
         }
+        payload[length - 1] = ']';
+
+        if (!_publishReliable(Reliable::Grid, _mqttTopicGrid, payload, length)) return;
+        _publishMqtt.grid = false;
+        _nextGridPublishUnixSecond = MqttGridSchedule::nextAlignedBoundarySeconds(CustomTime::getUnixTime(), MQTT_GRID_PUBLISH_ALIGN_SECONDS);
     }
 
     static void _publishEnergy() {
@@ -2879,11 +2946,7 @@ namespace Mqtt
         // Hold the exact readings sent until the broker confirms them, so a buffered copy carries
         // the same timestamps and dedups in the cloud. A minute still held from an earlier boundary
         // was never confirmed: buffer it before the hold is replaced.
-        if (_heldCaptureBoundary != _nextEnergyPublishUnixSecond) {
-            _checkHeldCaptureDelivery();
-            _flushHeldCapture();
-        }
-        _heldCaptureDelivery.active = false;
+        if (_heldCaptureBoundary != _nextEnergyPublishUnixSecond) _flushHeldCapture();
         _heldCaptureBoundary = (uint32_t)_nextEnergyPublishUnixSecond;
         _heldCaptureGeneration = OfflineEnergy::getGeneration();
         _heldCaptureCount = 0;
@@ -2929,12 +2992,8 @@ namespace Mqtt
             return;
         }
 
-        if (_publishJsonStreaming(doc, _mqttTopicEnergy)) {
+        if (_publishJsonReliable(Reliable::Energy, doc, _mqttTopicEnergy)) {
             _lastLiveEnergyBoundaryUnixSecond = _nextEnergyPublishUnixSecond;
-            if (_heldCaptureCount > 0) {
-                _awaitDelivery(_heldCaptureDelivery);
-                if (!_heldCaptureDelivery.active) _flushHeldCapture();
-            }
             _publishMqtt.energy = false;
             // Past the boundary just sent even if the clock stepped back a little, so it is not sent twice
             uint64_t nextBoundary = MqttGridSchedule::nextAlignedBoundarySeconds(CustomTime::getUnixTime(), MQTT_ENERGY_PUBLISH_ALIGN_SECONDS);
@@ -2955,15 +3014,9 @@ namespace Mqtt
         systemDynamicInfoToJson(systemDynamicInfo, docSystemDynamic);
         doc["data"] = docSystemDynamic;
 
-        if (_publishJsonStreaming(doc, _mqttTopicSystemDynamic)) {
-            _publishMqtt.systemDynamic = false;
-            _lastMillisSystemDynamicPublished = millis64();
-            LOG_DEBUG("System dynamic info published to MQTT");
-        } else if (_cloudSessionLost("system dynamic info")) {
-            LOG_DEBUG("Failed to publish system dynamic info");
-        } else {
-            LOG_ERROR("Failed to publish system dynamic info");
-        }
+        if (!_publishJsonReliable(Reliable::SystemDynamic, doc, _mqttTopicSystemDynamic)) return;
+        _publishMqtt.systemDynamic = false;
+        _lastMillisSystemDynamicPublished = millis64();
     }
 
     static void _publishStatistics() {
@@ -2976,15 +3029,9 @@ namespace Mqtt
         statisticsToJson(statistics, docStatistics);
         doc["statistics"] = docStatistics;
 
-        if (_publishJsonStreaming(doc, _mqttTopicStatistics)) {
-            _publishMqtt.statistics = false;
-            _lastMillisStatisticsPublished = millis64();
-            LOG_DEBUG("Statistics published to MQTT");
-        } else if (_cloudSessionLost("statistics")) {
-            LOG_DEBUG("Failed to publish statistics");
-        } else {
-            LOG_ERROR("Failed to publish statistics");
-        }
+        if (!_publishJsonReliable(Reliable::Statistics, doc, _mqttTopicStatistics)) return;
+        _publishMqtt.statistics = false;
+        _lastMillisStatisticsPublished = millis64();
     }
 
     // One record per cycle. A backlog of archived crashes is a few hundred kB of
@@ -3059,9 +3106,7 @@ namespace Mqtt
         doc["function"] = entry.function;
         doc["message"] = entry.message;
 
-        if (!_publishJsonStreaming(doc, logTopic)) {
-            LOG_ERROR("Failed to publish log entry via streaming");
-        }
+        if (!_publishJson(doc, logTopic)) LOG_ERROR("Failed to publish log entry");
     }
 
     // Fast path meant to beat the capacitor hold-up window: published directly,
@@ -3092,25 +3137,24 @@ namespace Mqtt
             channel["pf"] = roundToDecimals(meterValues.powerFactor, POWER_FACTOR_DECIMALS);
         }
 
-        if (!_publishJsonStreaming(doc, _mqttTopicAlarm)) {
-            LOG_ERROR("Failed to publish alarm via streaming");
-        }
+        if (!_publishJson(doc, _mqttTopicAlarm)) LOG_ERROR("Failed to publish alarm");
     }
 
     static void _checkPublishMqtt() {
-        // Once the session is gone, stop the pass: every flag is only cleared on success (energy
-        // and crash are re-armed by their own checks), so the rest are retried after reconnect
-        if (_publishMqtt.meter) {_publishMeter(); if (_cloudSessionLost("meter data")) return;}
-        if (_publishMqtt.grid) {_publishGrid(); if (_cloudSessionLost("grid data")) return;}
-        if (_publishMqtt.energy) {_publishEnergy(); if (_cloudSessionLost("energy data")) return;}
-        if (_publishMqtt.systemDynamic) {_publishSystemDynamic(); if (_cloudSessionLost("system dynamic info")) return;}
-        if (_publishMqtt.statistics) {_publishStatistics(); if (_cloudSessionLost("statistics")) return;}
-        if (_publishMqtt.crash) {_publishCrash(); if (_cloudSessionLost("crash data")) return;}
+        // One at a time, the next once the broker confirms it: the flags left set are for the next passes.
+        // Meter data comes after the two sent once a minute, which its backlog could otherwise hold back.
+        if (_publishMqtt.energy && _readyForReliable()) _publishEnergy();
+        if (_publishMqtt.grid && _readyForReliable()) _publishGrid();
+        if (_publishMqtt.meter && _readyForReliable()) _publishMeter();
+        if (_publishMqtt.systemDynamic && _readyForReliable()) _publishSystemDynamic();
+        if (_publishMqtt.statistics && _readyForReliable()) _publishStatistics();
+        if (_publishMqtt.crash && _readyForReliable()) _publishCrash();
         if (_publishMqtt.requestOta) {_publishOtaJobsRequest(); if (_cloudSessionLost("OTA request")) return;}
         if (millis64() >= _nextCloudClockCheckMillis) _publishCloudClockCheck();
     }
 
     static void _checkIfPublishMeterNeeded() {
+        if (_publishMqtt.meter) return;
         UBaseType_t queueSize = _meterQueue ? uxQueueMessagesWaiting(_meterQueue) : 0;
         size_t estimatedJsonSize = queueSize * MQTT_METER_ESTIMATED_PER_ENTRY;
 
@@ -3124,7 +3168,7 @@ namespace Mqtt
         // 2. The queue is close to capacity, regardless of threshold (avoid silently dropping entries)
         // OR, independent of power data being enabled:
         // 3. Enough time has passed since the last publish (flush whatever is queued)
-        // Real JSON size is checked during _publishMeterStreaming() with measureJson()
+        // The real size is checked while _publishMeter() builds the message
         // It is better to underestimate here (thus, the real payload will be more than 5kB) so we use all of the billable size
         // and only "risk" losing a few entries, which will just be published on the next cycle
         // Threshold and max interval are shadow-configurable (system.meter_publish_threshold_bytes / max_interval_ms)
@@ -3138,6 +3182,7 @@ namespace Mqtt
     }
 
     static void _checkIfPublishGridNeeded() {
+        if (_publishMqtt.grid) return;
         UBaseType_t queueSize = _gridQueue ? uxQueueMessagesWaiting(_gridQueue) : 0;
         if (queueSize == 0) return;
 
@@ -3186,6 +3231,7 @@ namespace Mqtt
     }
 
     static void _checkIfPublishEnergyNeeded() {
+        if (_publishMqtt.energy) return;
         uint64_t nowUnixSecond = CustomTime::getUnixTime();
 
         // First check since (re)connect: schedule the next aligned boundary
@@ -3210,7 +3256,6 @@ namespace Mqtt
     }
 
     static void _snapshotActiveEnergy(uint32_t boundaryUnixSecond) {
-        _heldCaptureDelivery.active = false;
         _heldCaptureBoundary = boundaryUnixSecond;
         _heldCaptureGeneration = OfflineEnergy::getGeneration();
         _heldCaptureCount = 0;
@@ -3228,38 +3273,9 @@ namespace Mqtt
     }
 
     static void _flushHeldCapture() {
-        _heldCaptureDelivery.active = false;
         if (_heldCaptureCount == 0) return;
         OfflineEnergy::append(_heldCapture, _heldCaptureCount, _heldCaptureGeneration);
         _heldCaptureCount = 0;
-    }
-
-    static void _awaitDelivery(PendingDelivery& delivery) {
-        delivery.active = _probedNet.sendProbe(delivery.ticket);
-        delivery.sentMillis = millis64();
-    }
-
-    enum class DeliveryState : uint8_t { Pending, Confirmed, Failed };
-
-    static DeliveryState _deliveryState(const PendingDelivery& delivery) {
-        if (_probedNet.isConfirmed(delivery.ticket)) return DeliveryState::Confirmed;
-        if (_probedNet.isLost(delivery.ticket)) return DeliveryState::Failed;
-        if (millis64() - delivery.sentMillis > MQTT_DELIVERY_CONFIRM_TIMEOUT_MS) return DeliveryState::Failed;
-        return DeliveryState::Pending;
-    }
-
-    // The live minute is only done once confirmed; otherwise it goes to the offline buffer
-    static void _checkHeldCaptureDelivery() {
-        if (!_heldCaptureDelivery.active) return;
-        DeliveryState state = _deliveryState(_heldCaptureDelivery);
-        if (state == DeliveryState::Pending) return;
-        if (state == DeliveryState::Confirmed) {
-            _heldCaptureDelivery.active = false;
-            _heldCaptureCount = 0;
-            return;
-        }
-        LOG_DEBUG("Live energy minute %lu unconfirmed, buffering it for replay", (unsigned long)_heldCaptureBoundary);
-        _flushHeldCapture();
     }
 
     static void _checkCloudOutageRestart(bool linkUp, bool connected) {
@@ -3282,7 +3298,7 @@ namespace Mqtt
     }
 
     static void _checkOfflineEnergyCapture(bool connected) {
-        _checkHeldCaptureDelivery();
+        _settleReliable();
 
         // Without a synced clock a record would carry a wrong absolute time; nothing is captured
         if (!CustomTime::isTimeSynched()) return;
@@ -3322,8 +3338,8 @@ namespace Mqtt
 
         uint64_t boundary = _nextOfflineCaptureUnixSecond;
 
-        // A minute held from an earlier boundary was never confirmed live (_checkHeldCaptureDelivery
-        // clears it on confirmation). One held for this boundary is the live copy awaiting its PINGRESP.
+        // A minute held from an earlier boundary was never confirmed live (_settleReliable
+        // clears it on confirmation). One held for this boundary is the live copy awaiting its PUBACK.
         if (_heldCaptureBoundary != boundary) _flushHeldCapture();
 
         _nextOfflineCaptureUnixSecond = MqttGridSchedule::nextAlignedBoundarySeconds(nowUnixSecond, MQTT_ENERGY_PUBLISH_ALIGN_SECONDS);
@@ -3338,20 +3354,11 @@ namespace Mqtt
     }
 
     static void _checkOfflineEnergyReplay() {
-        if (_replayDelivery.active) {
-            DeliveryState state = _deliveryState(_replayDelivery);
-            if (state == DeliveryState::Pending) return;
-            _replayDelivery.active = false;
-            if (state == DeliveryState::Confirmed) {
-                OfflineEnergy::commitReplayChunk();
-                LOG_DEBUG("Offline energy replay chunk confirmed (%lu segments left)", (unsigned long)OfflineEnergy::getSegmentCount());
-            } else {
-                LOG_DEBUG("Offline energy replay chunk unconfirmed, sending it again");
-            }
-        }
-
+        if (!_readyForReliable()) return;
         if (!OfflineEnergy::hasBacklog()) return;
-        if (millis64() - _lastOfflineReplayMillis < MQTT_OFFLINE_ENERGY_REPLAY_INTERVAL_MS) return;
+        // A chunk that the broker refuses by closing the connection must not keep the device reconnecting
+        uint64_t interval = _replayFailures >= MQTT_OFFLINE_ENERGY_REPLAY_MAX_FAILURES ? MQTT_OFFLINE_ENERGY_REPLAY_SLOW_INTERVAL_MS : MQTT_OFFLINE_ENERGY_REPLAY_INTERVAL_MS;
+        if (millis64() - _lastOfflineReplayMillis < interval) return;
         _lastOfflineReplayMillis = millis64();
 
         SpiRamAllocator allocator;
@@ -3363,10 +3370,11 @@ namespace Mqtt
         }
 
         // Committed only once confirmed: a chunk lost with a dropping link is offered again
-        if (_publishJsonStreaming(doc, _mqttTopicEnergy)) _awaitDelivery(_replayDelivery);
+        _publishJsonReliable(Reliable::EnergyReplay, doc, _mqttTopicEnergy);
     }
 
     static void _checkIfPublishSystemDynamicNeeded() {
+        if (_publishMqtt.systemDynamic) return;
         if ((millis64() - _lastMillisSystemDynamicPublished) > MQTT_MAX_INTERVAL_SYSTEM_DYNAMIC_PUBLISH) {
             _publishMqtt.systemDynamic = true;
             LOG_DEBUG("Set flag to publish system dynamic");
@@ -3374,6 +3382,7 @@ namespace Mqtt
     }
     
     static void _checkIfPublishStatisticsNeeded() {
+        if (_publishMqtt.statistics) return;
         if ((millis64() - _lastMillisStatisticsPublished) > MQTT_MAX_INTERVAL_STATISTICS_PUBLISH) {
             _publishMqtt.statistics = true;
             LOG_DEBUG("Set flag to publish statistics");
@@ -3383,7 +3392,9 @@ namespace Mqtt
     // The interval is checked before the archive, since hasArchivedCrash() walks
     // a LittleFS directory and this runs on every MQTT loop tick.
     static void _checkIfPublishCrashNeeded() {
+        if (_publishMqtt.crash) return;
         if ((millis64() - _lastMillisCrashPublished) <= MQTT_MAX_INTERVAL_CRASH_PUBLISH) return;
+        if (_crashPublishFailures >= CRASH_PUBLISH_MAX_FAILURES) return; // Until the next boot
 
         if (CrashMonitor::hasArchivedCrash()) {
             _publishMqtt.crash = true;
@@ -3417,9 +3428,9 @@ namespace Mqtt
             return false;
         }
 
-        _net.setCACert(AWS_IOT_CORE_CA_CERT);
-        _net.setCertificate(_awsIotCoreCert);
-        _net.setPrivateKey(_awsIotCorePrivateKey);
+        _net.client.setCACert(AWS_IOT_CORE_CA_CERT);
+        _net.client.setCertificate(_awsIotCoreCert);
+        _net.client.setPrivateKey(_awsIotCorePrivateKey);
 
         LOG_DEBUG("MQTT certificates setup complete");
         return true;
@@ -3429,7 +3440,7 @@ namespace Mqtt
     {
         LOG_DEBUG("Attempting to connect to MQTT (attempt %lu)...", _mqttConnectionAttempt + 1);
 
-        if (_clientMqtt.connect(DEVICE_ID)) // Automatically uses the certificates set in _setupMqttWithDeviceCertificates
+        if (_clientMqtt.connect()) // Automatically uses the certificates set in _setupMqttWithDeviceCertificates
         {
             LOG_INFO("Connected to MQTT");
 
@@ -3457,10 +3468,10 @@ namespace Mqtt
             _mqttConnectionAttempt++;
             statistics.mqttConnectionErrors++;
 
-            if (currentState == MQTT_CONNECT_BAD_CREDENTIALS || currentState == MQTT_CONNECT_UNAUTHORIZED) {
+            if (currentState == ReliableMqtt::BAD_CREDENTIALS || currentState == ReliableMqtt::UNAUTHORIZED) {
                 LOG_ERROR("MQTT connection failed due to authorization error (%s, %d). Stopping MQTT task; check factory certificates",
                           _getMqttStateReason(currentState), currentState);
-                _taskShouldRun = false; // Signal the task loop to exit (cannot call _stopTask from inside the task: it would deadlock)
+                _taskStopRequested = true;
                 return false;
             }
 
@@ -3511,59 +3522,109 @@ namespace Mqtt
         return true;
     }
 
-    static bool _publishJsonStreaming(JsonDocument &jsonDocument, const char* topic, bool retain) {
-        if (topic == nullptr) {
-            LOG_WARNING("Null topic provided");
-            statistics.mqttMessagesPublishedError++;
-            return false;
+    // Null if there is nothing to send or no memory
+    static uint8_t* _serializePayload(JsonDocument &jsonDocument, size_t* length) {
+        *length = jsonDocument.overflowed() ? 0 : measureJson(jsonDocument);
+        uint8_t* payload = *length > 0 ? (uint8_t*)ps_malloc(*length + 1) : nullptr;
+        if (payload != nullptr) serializeJson(jsonDocument, (char*)payload, *length + 1);
+        return payload;
+    }
+
+    static bool _publishJson(JsonDocument &jsonDocument, const char* topic, bool retain) {
+        bool published = false;
+        if (!CustomNet::isFullyConnected() || !_clientMqtt.online()) {
+            LOG_WARNING("MQTT not connected (%s). Skipping publish on %s", _getMqttStateReason(_clientMqtt.state()), topic);
+        } else {
+            size_t length = 0;
+            uint8_t* payload = _serializePayload(jsonDocument, &length);
+            published = _clientMqtt.publish(topic, payload, length, retain);
+            free(payload);
+            if (!published) LOG_WARNING("Failed to publish %zu bytes to %s. MQTT client state: %s", length, topic, _getMqttStateReason(_clientMqtt.state()));
         }
 
-        if (!CustomNet::isFullyConnected()) { // No need to check for internet since connected() will do it anyway
-            LOG_WARNING("WiFi not connected. Skipping streaming publish on %s", topic);
+        if (published) statistics.mqttMessagesPublished++;
+        else statistics.mqttMessagesPublishedError++;
+        return published;
+    }
+
+    // Reliable publishing
+    // ===================
+
+    static const char* _reliableName(Reliable kind) {
+        switch (kind) {
+            case Reliable::Meter: return "meter data";
+            case Reliable::Grid: return "grid data";
+            case Reliable::Energy: return "energy data";
+            case Reliable::EnergyReplay: return "offline energy";
+            case Reliable::SystemDynamic: return "system dynamic info";
+            case Reliable::Statistics: return "statistics";
+            case Reliable::Crash: return "crash data";
+            case Reliable::Collector: return "collector data";
+        }
+        return "unknown";
+    }
+
+    // Frees `payload`. True once handed to the client: _settleReliable() has the outcome.
+    static bool _publishReliable(Reliable kind, const char* topic, uint8_t* payload, size_t length) {
+        bool onFlash = kind == Reliable::Energy || kind == Reliable::EnergyReplay || kind == Reliable::Crash;
+        bool accepted = _clientMqtt.publishReliable(topic, payload, length,
+                                                    onFlash ? ReliableMqtt::AfterDrop::Fail : ReliableMqtt::AfterDrop::Resend);
+        free(payload);
+        if (accepted) {
+            _lastReliable = kind;
+            return true;
+        }
+        _reliableRetryAtMs = millis64() + MQTT_NO_MEMORY_RETRY_MS;
+        statistics.mqttMessagesPublishedError++;
+        LOG_ERROR("Failed to publish %s (%zu bytes): no memory", _reliableName(kind), length);
+        return false;
+    }
+
+    static bool _publishJsonReliable(Reliable kind, JsonDocument &jsonDocument, const char* topic) {
+        size_t length = 0;
+        uint8_t* payload = _serializePayload(jsonDocument, &length);
+        return _publishReliable(kind, topic, payload, length);
+    }
+
+    static void _settleReliable() {
+        bool delivered = false;
+        if (!_clientMqtt.takeOutcome(&delivered)) return;
+
+        if (delivered) statistics.mqttMessagesPublished++;
+        else {
             statistics.mqttMessagesPublishedError++;
-            return false;
+            _cloudSessionLost(_reliableName(_lastReliable));
         }
 
-        if (!_clientMqtt.connected()) {
-            LOG_WARNING("MQTT not connected (%s). Skipping streaming publish on %s", _getMqttStateReason(_clientMqtt.state()), topic);
-            statistics.mqttMessagesPublishedError++;
-            return false;
+        switch (_lastReliable) {
+            case Reliable::Energy:
+                if (_heldCaptureBoundary != _lastLiveEnergyBoundaryUnixSecond) break; // Already moved to flash
+                if (delivered) _heldCaptureCount = 0;
+                else _flushHeldCapture();
+                break;
+            case Reliable::EnergyReplay:
+                if (delivered) {
+                    _replayFailures = 0;
+                    OfflineEnergy::commitReplayChunk(); // Otherwise the same chunk is offered again
+                } else if (++_replayFailures == MQTT_OFFLINE_ENERGY_REPLAY_MAX_FAILURES) {
+                    LOG_WARNING("Offline energy not delivered after %lu attempts in a row, trying less often", _replayFailures);
+                }
+                break;
+            case Reliable::Crash:
+                if (delivered) {
+                    _crashPublishFailures = 0;
+                    // Kept in dev, to inspect it locally too: it is then published again and again,
+                    // which is harmless since it has the same ID
+                    #ifndef ENV_DEV
+                    CrashMonitor::removeArchivedCrash(_crashInFlight);
+                    #endif
+                } else if (++_crashPublishFailures >= CRASH_PUBLISH_MAX_FAILURES) {
+                    LOG_WARNING("Crash %s not delivered after %lu attempts, waiting for the next boot", _crashInFlight, _crashPublishFailures);
+                }
+                break;
+            default: // Sent again across reconnects, so this is the end of it
+                if (!delivered) LOG_WARNING("Gave up on a message of %s: the broker never confirmed it", _reliableName(_lastReliable));
         }
-
-        size_t payloadLength = measureJson(jsonDocument);
-        if (payloadLength == 0) {
-            LOG_WARNING("Empty JSON payload. Skipping streaming publish to %s", topic);
-            statistics.mqttMessagesPublishedError++;
-            return false;
-        }
-
-        LOG_DEBUG("Starting streaming publish to topic '%s' with payload size %zu bytes", topic, payloadLength);
-
-        if (!_clientMqtt.beginPublish(topic, payloadLength, retain)) {
-            LOG_WARNING("Failed to begin streaming publish to %s. MQTT client state: %s", topic, _getMqttStateReason(_clientMqtt.state()));
-            statistics.mqttMessagesPublishedError++;
-            return false;
-        }
-
-        uint64_t sentBefore = _probedNet.bytesWritten();
-        BufferingPrint bufferedMqttClient(_clientMqtt, STREAM_UTILS_MQTT_PACKET_SIZE);
-        size_t bytesWritten = serializeJson(jsonDocument, bufferedMqttClient);
-        bufferedMqttClient.flush();
-        _clientMqtt.endPublish();
-        size_t bytesSent = (size_t)(_probedNet.bytesWritten() - sentBefore);
-
-        if (bytesWritten != payloadLength || bytesSent != payloadLength) {
-            LOG_WARNING("Streaming publish size mismatch on %s: expected %zu bytes, serialized %zu, sent %zu",
-                        topic, payloadLength, bytesWritten, bytesSent);
-            statistics.mqttMessagesPublishedError++;
-            // The broker is now mid-packet: anything sent next would be read as this payload
-            if (bytesSent != payloadLength) _probedNet.stop();
-            return false;
-        }
-
-        statistics.mqttMessagesPublished++;
-        LOG_DEBUG("Streaming publish successful: %zu bytes written to topic '%s'", bytesWritten, topic);
-        return true;
     }
 
     // Queue processing and streaming
@@ -3582,7 +3643,7 @@ namespace Mqtt
                millis64() - startMs < budgetMs &&
                xQueueReceive(_logQueue, &entry, 0) == pdTRUE) { // Time to wait should be 0 so we don't block the publisher
             loops++;
-            if (CustomNet::isFullyConnected() && _clientMqtt.connected()) {
+            if (CustomNet::isFullyConnected() && _clientMqtt.online()) {
                 _publishLog(entry);
             } else {
                 // If not connected, put it back in the queue if there's space
@@ -3601,88 +3662,12 @@ namespace Mqtt
         uint32_t loops = 0;
         while (xQueueReceive(_alarmQueue, &entry, 0) == pdTRUE && loops < MAX_LOOP_ITERATIONS) {
             loops++;
-            if (CustomNet::isFullyConnected() && _clientMqtt.connected()) {
+            if (CustomNet::isFullyConnected() && _clientMqtt.online()) {
                 _publishAlarm(entry);
             } else {
                 xQueueSendToFront(_alarmQueue, &entry, 0);
                 break;
             }
-        }
-    }
-
-    static bool _publishMeterStreaming() {
-        // Power-only: bare array of [unixTimeMs, channel, activePower, powerFactor]
-        // points. Voltage and per-channel energy counters are published
-        // separately on the dedicated energy topic (see _publishEnergy()).
-        SpiRamAllocator allocator;
-        JsonDocument doc(&allocator);
-
-        // Only add power data points if sendPowerDataEnabled is true and connected
-        // CRITICAL: Check connectivity BEFORE dequeuing to prevent data loss
-        uint32_t entriesAdded = 0;
-        if (
-            _sendPowerDataEnabled && // Send only if the send power data flag is enabled (to save on data)
-            _initializeMeterQueue() && 
-            // Ensure connectivity again!
-            CustomNet::isFullyConnected() &&  // Fail fast
-            _clientMqtt.connected()
-        ) {
-            PayloadMeter payloadMeter;
-            uint32_t loops = 0;
-            size_t payloadBytes = 1; // Running array size, as in _publishGrid
-            while ((uxQueueMessagesWaiting(_meterQueue) > 0) && loops < MAX_LOOP_ITERATIONS) {
-                loops++;
-
-                if (xQueueReceive(_meterQueue, &payloadMeter, 0) != pdTRUE) break;
-
-                JsonArray powerArray = doc.add<JsonArray>();
-                powerArray.add(payloadMeter.unixTimeMs);
-                powerArray.add(payloadMeter.channel);
-                powerArray.add(roundToDecimals(payloadMeter.activePower, POWER_DECIMALS));
-                powerArray.add(roundToDecimals(payloadMeter.powerFactor, POWER_FACTOR_DECIMALS));
-                entriesAdded++;
-                payloadBytes += measureJson(powerArray) + 1;
-
-                // Check if we're approaching the minimum billable size (optimize costs by staying just under)
-                // Deliberately fixed at ~5 KB, independent of _meterPublishThresholdBytes: the threshold
-                // only decides WHEN to publish, never how big one message gets. IoT Core bills Basic
-                // Ingest rules and actions per 5 KB block, so one 50 KB message costs the same as ten
-                // 5 KB ones and bigger messages would only add latency and widen the data lost on a
-                // reboot. Consequence: a threshold above ~5 KB has no cost benefit (decided 2026-10-11).
-                if (payloadBytes > AWS_IOT_CORE_MQTT_PAYLOAD_MINIMUM_BILLABLE * MQTT_METER_PAYLOAD_THRESHOLD_MULTIPLIER) {
-                    LOG_DEBUG(
-                        "Meter data JSON approaching billable threshold (%u bytes, max %u), stopping queue processing (missing %d points)",
-                        payloadBytes, AWS_IOT_CORE_MQTT_PAYLOAD_MINIMUM_BILLABLE, uxQueueMessagesWaiting(_meterQueue)
-                    );
-                    break; // Remaining entries will be sent in the next publish
-                }
-            }
-        }
-
-        // Validate that we have actual data before publishing
-        if (doc.size() == 0) {
-            LOG_DEBUG("No meter data available for publishing");
-            return true; // Not an error, just no data
-        }
-
-        LOG_DEBUG("Publishing meter JSON with %u entries | Size: %u bytes | Queue entries added: %u | Remaining in queue: %u", 
-                  doc.size(), measureJson(doc), entriesAdded, uxQueueMessagesWaiting(_meterQueue));
-        
-        return _publishJsonStreaming(doc, _mqttTopicMeter);
-    }
-
-    static bool _publishMeterJson() {
-        if (!_initializeMeterQueue()) return false;
-
-        // Single publish attempt - no loop to clear entire queue
-        if (_publishMeterStreaming()) {
-            _publishMqtt.meter = false;
-            LOG_DEBUG("Meter data published successfully");
-            return true;
-        } else {
-            if (_cloudSessionLost("meter data")) LOG_DEBUG("Failed to publish meter data");
-            else LOG_ERROR("Failed to publish meter data");
-            return false;
         }
     }
 
@@ -3717,7 +3702,7 @@ namespace Mqtt
         doc["coreDumpEncoding"] = "gzip+base64";
 
         // Checked before spending PSRAM on the encode. See fitsPublishLimit() for
-        // where the ceiling comes from and why overshooting it is not benign.
+        // where the ceiling comes from.
         size_t topicLength = strlen(_mqttTopicCrash);
         size_t metadataBytes = measureJson(doc) + CRASH_PUBLISH_COREDUMP_FIELD_OVERHEAD;
         if (!CrashArchivePolicy::fitsPublishLimit(compressedSize, metadataBytes, topicLength)) {
@@ -3764,26 +3749,17 @@ namespace Mqtt
         encoded[encodedLength] = '\0';
 
         // Linked, not copied: the document holds the pointer, so `encoded` has to
-        // outlive serialization and must not be freed before the publish returns
+        // outlive serialization
         doc["coreDump"] = JsonString((const char*)encoded, encodedLength, true);
 
-        bool published = _publishJsonStreaming(doc, _mqttTopicCrash);
+        bool published = _publishJsonReliable(Reliable::Crash, doc, _mqttTopicCrash);
         free(encoded);
+        if (!published) return CrashPublishOutcome::Retry;
 
-        if (!published) {
-            LOG_ERROR("Failed to publish archived crash %s, keeping it on flash to retry", baseName);
-            return CrashPublishOutcome::Retry;
-        }
-
-        LOG_DEBUG("Published crash %s in a single message (%zu bytes of gzipped dump, %zu bytes encoded)",
+        snprintf(_crashInFlight, sizeof(_crashInFlight), "%s", baseName);
+        LOG_DEBUG("Publishing crash %s in a single message (%zu bytes of gzipped dump, %zu bytes encoded)",
                  baseName, readSize, encodedLength);
 
-        // Only remove the crash in production builds; in dev we might want to inspect locally also
-        // NOTE: this means that all crashes will be continously published via MQTT at each boot; 
-        // given they have the same ID, this should not cause problems
-        #ifndef ENV_DEV
-        CrashMonitor::removeArchivedCrash(baseName);
-        #endif
         return CrashPublishOutcome::Published;
     }
 
@@ -3795,7 +3771,7 @@ namespace Mqtt
         char topic[MQTT_TOPIC_BUFFER_SIZE];
         _constructMqttTopicReservedThings("jobs/get", topic, sizeof(topic));
 
-        if (!_publishJsonStreaming(doc, topic)) {
+        if (!_publishJson(doc, topic)) {
             if (_cloudSessionLost("OTA request")) LOG_DEBUG("Failed to publish OTA request");
             else LOG_ERROR("Failed to publish OTA request");
             return false;
@@ -3818,7 +3794,7 @@ namespace Mqtt
 
         char topic[MQTT_TOPIC_BUFFER_SIZE];
         _constructMqttTopicReservedThings("jobs/get", topic, sizeof(topic));
-        if (!_publishJsonStreaming(doc, topic)) LOG_DEBUG("Failed to publish the cloud clock check");
+        if (!_publishJson(doc, topic)) LOG_DEBUG("Failed to publish the cloud clock check");
     }
 
     static void _publishOtaJobDetail(const char* jobId) {
@@ -3832,7 +3808,7 @@ namespace Mqtt
         JsonDocument doc(&allocator); // This could be empty, but we send the time anyway
         doc["unixTime"] = CustomTime::getUnixTimeMilliseconds();
         
-        if (_publishJsonStreaming(doc, fullTopic)) {
+        if (_publishJson(doc, fullTopic)) {
             LOG_DEBUG("Requested job details for: %s", jobId);
         } else {
             LOG_ERROR("Failed to request job details for: %s", jobId);
@@ -3894,17 +3870,16 @@ namespace Mqtt
         }
     }
 
-    // True once the broker answers a ping written now, so it has read everything sent before it
-    static bool _waitForDelivery(uint32_t timeoutMs) {
-        PendingDelivery delivery;
-        _awaitDelivery(delivery);
-        while (delivery.active && millis64() - delivery.sentMillis < timeoutMs) {
-            DeliveryState state = _deliveryState(delivery);
-            if (state != DeliveryState::Pending) return state == DeliveryState::Confirmed;
-            if (!_clientMqtt.loop()) return false;
+    // True once nothing is waiting for the broker's confirmation
+    static bool _waitForReliable(uint32_t timeoutMs) {
+        uint64_t startMs = millis64();
+        while (_clientMqtt.isInFlight()) {
+            if (millis64() - startMs >= timeoutMs || !_clientMqtt.pump()) return false;
+            _clientMqtt.discardInbound(); // Too late to act on it, and a full inbox would stop the reads
             delay(MQTT_STOP_POLL_INTERVAL_MS);
         }
-        return false;
+        _settleReliable();
+        return true;
     }
 
     // Sends what only lives in RAM before a restart. The deadline counts from the stop request:
@@ -3914,11 +3889,15 @@ namespace Mqtt
             uint64_t now = millis64();
             return now < _lastDataDeadlineMs ? (uint32_t)(_lastDataDeadlineMs - now) : 0;
         };
-        auto canSend = [&remainingMs]() { return remainingMs() > 0 && CustomNet::isFullyConnected() && _clientMqtt.connected(); };
+        auto canSend = [&remainingMs]() { return remainingMs() > 0 && CustomNet::isFullyConnected() && _clientMqtt.online(); };
         if (_reconnectRequested || !canSend()) return;
 
-        // A link that died silently would block a write for longer than the task has left
-        if (!_waitForDelivery(min(remainingMs(), (uint32_t)MQTT_STOP_PING_TIMEOUT_MS))) {
+        // First one small publish, to be confirmed: on a link that died silently the rest would block
+        // in a write for longer than the task has left
+        _settleReliable();
+        _publishMqtt.statistics = true;
+        if (_clientMqtt.readyForReliable()) _publishStatistics();
+        if (!_waitForReliable(min(remainingMs(), (uint32_t)MQTT_STOP_PING_TIMEOUT_MS))) {
             LOG_DEBUG("Broker not answering, skipping the last publishes");
             return;
         }
@@ -3927,13 +3906,18 @@ namespace Mqtt
         for (uint32_t loops = 0; loops < MAX_LOOP_ITERATIONS && canSend() && _sendPowerDataEnabled &&
                                  _meterQueue && uxQueueMessagesWaiting(_meterQueue) > 0; loops++) {
             _publishMeter(); // One message per call
+            if (!_clientMqtt.isInFlight()) break; // No memory for it
+            if (!_waitForReliable(remainingMs())) return;
         }
         if (canSend()) _publishGrid();
-        if (canSend()) _publishStatistics();
-        if (canSend()) _publishSystemDynamic();
+        if (!_waitForReliable(remainingMs())) return;
+        if (canSend() && _publishMqtt.statistics) _publishStatistics();
+        if (!_waitForReliable(remainingMs())) return;
         uint32_t leftMs = remainingMs();
         _processLogQueue(leftMs > MQTT_STOP_CONFIRM_RESERVE_MS ? leftMs - MQTT_STOP_CONFIRM_RESERVE_MS : 0);
-        bool delivered = _waitForDelivery(remainingMs());
+        // Its confirmation means that the broker has read the logs before it too
+        if (canSend()) _publishSystemDynamic();
+        bool delivered = _waitForReliable(remainingMs());
         LOG_DEBUG("Last publishes %s, %lu ms left", delivered ? "delivered" : "not confirmed", (unsigned long)remainingMs());
     }
 
@@ -3948,16 +3932,10 @@ namespace Mqtt
         // MQTT connection check is sufficient - if TCP to AWS fails, we'll detect it here
         // Use vars explicitly here so later in the logs they have the same exact values
         bool wifiOk = CustomNet::isFullyConnected();
-        bool mqttConnected = _clientMqtt.connected();
-        _lastPacketWasTunnel = false;
-        bool mqttLoopOk = _clientMqtt.loop(); // Also process incoming messages with loop()
-        // loop() reads one packet per call. While tunnel frames keep arriving, read
-        // more of them now; any other packet stops the spin, so the single-slot
-        // command and shadow handoffs still see one packet per drain.
-        for (int spin = 0; mqttLoopOk && _lastPacketWasTunnel && spin < TUNNEL_MQTT_RX_SPIN && _net.available() > 0; spin++) {
-            _lastPacketWasTunnel = false;
-            mqttLoopOk = _clientMqtt.loop();
-        }
+        bool mqttConnected = _clientMqtt.online();
+        bool mqttLoopOk = _clientMqtt.pump();
+        _settleReliable();
+        if (_clientMqtt.isInFlight()) _cloudSessionLost(_reliableName(_lastReliable));
 
         Collector::setOtaBusy(_otaTaskHandle != nullptr || _otaRebootPending);
         Collector::setCloudConnected(wifiOk && mqttConnected && mqttLoopOk);
@@ -3969,6 +3947,8 @@ namespace Mqtt
             statistics.mqttConnectionErrors++;
             return;
         }
+
+        _clientMqtt.dispatchInbound(_subscribeCallback); // One per pass: commands and shadow deltas have a single slot each
 
         // Process queues and publishing. Alarm goes first, ahead of routine logs.
         _processAlarmQueue();
@@ -3990,6 +3970,7 @@ namespace Mqtt
 #ifdef ENV_DEV
         _drainPendingJob(); // dev-injected synthetic job, same off-the-callback rule
 #endif
+        if (_clientMqtt.isInFlight() && !_clientMqtt.pump()) _cloudSessionLost(_reliableName(_lastReliable)); // Sent now, not on the next pass
     }
 
     // Utilities
@@ -3998,7 +3979,7 @@ namespace Mqtt
     static const char* _getMqttStateReason(int32_t state)
     {
         // Full description of the MQTT state codes
-        // -4 : MQTT_CONNECTION_TIMEOUT - the server didn't respond within the keepalive time
+        // -4 : MQTT_CONNECTION_TIMEOUT - the server accepted the connection but did not answer
         // -3 : MQTT_CONNECTION_LOST - the network connection was broken
         // -2 : MQTT_CONNECT_FAILED - the network connection failed
         // -1 : MQTT_DISCONNECTED - the client is disconnected cleanly
@@ -4123,7 +4104,7 @@ namespace Mqtt
             setDetail("rssi", "%d", WiFi.RSSI());
         }
 
-        if (_publishJsonStreaming(doc, fullTopic)) {
+        if (_publishJson(doc, fullTopic)) {
             LOG_DEBUG("Published OTA status '%s' for job %s", status, jobId);
             return true;
         }
@@ -4234,7 +4215,7 @@ namespace Mqtt
     // REJECTED (already_up_to_date) and keep _otaCurrentJobId from being overwritten.
     // A reboot before it lands keeps the persisted pending state, and the next boot
     // validates and reports again. Retries wait for the MQTT task's own connection fact:
-    // polling the client from this task while it reconnects would race the TLS handshake.
+    // asking the client from this task would wait for a whole connect in progress.
     static bool _reportOtaFinalStatus(const char* status, const char* reason) {
         const uint32_t maxAttempts = OTA_FINAL_STATUS_RETRY_WINDOW / OTA_FINAL_STATUS_RETRY_INTERVAL;
         for (uint32_t attempt = 0; attempt <= maxAttempts; attempt++) {

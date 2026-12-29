@@ -15,8 +15,8 @@
 // number of named shadows. Each shadow registers a Descriptor with a ReportFn
 // (serialize current state) and, if writable, an ApplyFn (apply a cloud delta).
 //
-// Threading model (no PubSubClient access happens off the MQTT task):
-//  - routeMessage()  runs inside the PubSubClient callback (MQTT task): it only
+// Threading model (no MQTT client access happens off the MQTT task):
+//  - routeMessage()  runs inside the MQTT receive callback (MQTT task): it only
 //    copies the inbound payload out and flags it, never applies or publishes.
 //  - checkPublish()  runs in the MQTT task body: it drains pending deltas
 //    (apply -> ack publish) and pending reports, and republishes any writable
@@ -54,12 +54,12 @@ void onMqttConnected();
 
 // Inspect an inbound MQTT topic; if it is a shadow topic, copy the payload out,
 // flag it for the task-body drain, and return true (handled). Never applies or
-// publishes - safe to call from the PubSubClient callback. Returns false if the
+// publishes - safe to call from the MQTT receive callback. Returns false if the
 // topic is not a shadow topic.
 bool routeMessage(const char* topic, const char* payload);
 
 // Drain pending deltas, local edits and reports for all shadows. Call from the
-// MQTT task body (after _clientMqtt.loop()).
+// MQTT task body (after the receive callback).
 void checkPublish();
 
 // Queue a full reported publish for one shadow (flag only; cross-task safe).
