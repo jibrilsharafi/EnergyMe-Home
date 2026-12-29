@@ -24,6 +24,9 @@
 // Does not compile if utils/patch_libraries.py did not patch ESPAsyncWebServer.
 static_assert(RequestBudget::MAX_BYTES > 0, "ESPAsyncWebServer is not patched");
 
+// The file ESP32-targz is extracting. It stays open when the extraction fails, and makes the next one fail too.
+extern fs::File untarredFile;
+
 namespace CustomServer
 {
     static TaskHeartbeat _healthCheckHeartbeat;
@@ -156,6 +159,7 @@ namespace CustomServer
     static bool _fetchGitHubReleaseInfo(JsonDocument &doc);
     static void _serveFirmwareStatusEndpoint();
     static void _handleOtaUploadComplete(AsyncWebServerRequest *request);
+    static void _completeOtaUpload();
     static void _handleOtaUploadData(AsyncWebServerRequest *request, const String& filename, 
                                    size_t index, uint8_t *data, size_t len, bool final);
     
@@ -1640,19 +1644,25 @@ namespace CustomServer
             doc["md5"] = Update.md5String();
             _sendJsonResponse(request, doc);
             
-            LOG_INFO("OTA update completed successfully");
-            LOG_DEBUG("New firmware MD5: %s", Update.md5String().c_str());
-            // Distinct from the MQTT/cloud OTA success log: local uploads have no
-            // cryptographic signature check (see ota-firmware-signature-verification spec)
-            LOG_WARNING("Firmware installed via local web upload - not cryptographically verified");
-
-            // Fresh image in the partition - give it its own rollback chance,
-            // independent of whatever the previous firmware already consumed
-            BootRecovery::setAutoRollbackBlocked(false);
-
-            Led::blinkGreenFast(Led::PRIO_CRITICAL, 3000ULL);
-            setRestartSystem("Restart needed after firmware update");
+            _completeOtaUpload();
         }
+    }
+
+    // The new image is in place and will be the next to boot
+    static void _completeOtaUpload()
+    {
+        LOG_INFO("OTA update completed successfully");
+        LOG_DEBUG("New firmware MD5: %s", Update.md5String().c_str());
+        // Distinct from the MQTT/cloud OTA success log: local uploads have no
+        // cryptographic signature check (see ota-firmware-signature-verification spec)
+        LOG_WARNING("Firmware installed via local web upload - not cryptographically verified");
+
+        // Fresh image in the partition - give it its own rollback chance,
+        // independent of whatever the previous firmware already consumed
+        BootRecovery::setAutoRollbackBlocked(false);
+
+        Led::blinkGreenFast(Led::PRIO_CRITICAL, 3000ULL);
+        setRestartSystem("Restart needed after firmware update");
     }
 
     // Upload and body callbacks run DURING body parsing - WebRequest.cpp calls
@@ -1667,7 +1677,7 @@ namespace CustomServer
     //
     // So the upload routes must check for themselves, on the first chunk, before anything is
     // written. Returns true when the caller should stop; the response is already set, and
-    // _handleOtaUploadComplete/_handleFileUploadData bail on request->getResponse().
+    // the later chunks are ignored because the request never became the owner of an upload.
     static bool _rejectUploadIfNotPermitted(AsyncWebServerRequest *request)
     {
         // Throttle before authenticating. This runs during body parsing, ahead of the lockout
@@ -1717,13 +1727,17 @@ namespace CustomServer
         return false;
     }
 
-    // The owner's connection closed. After a completed upload the completion handler has
-    // already let go; anything else is a transfer that died half way.
+    // The owner's connection closed. The completion handler lets go before that, unless the
+    // connection was lost with the image already in place: the lockout then refuses the request.
     static void _releaseOtaOwner(AsyncWebServerRequest *request)
     {
         if (request != _otaOwner) return;
         _otaOwner = nullptr;
-        if (_otaFinalized) return;
+        if (_otaFinalized) {
+            _stopOtaTimeoutTask();
+            _completeOtaUpload();
+            return;
+        }
         LOG_WARNING("Firmware upload connection closed before completion - aborting the update");
         _abortOtaUpload();
     }
@@ -5170,6 +5184,7 @@ namespace CustomServer
                         extractSuccess = true;
                     } else {
                         LOG_ERROR("TAR extraction failed with error code: %d", tarUnpacker->tarGzGetError());
+                        untarredFile.close();
                     }
 
                     delete tarUnpacker;
