@@ -56,7 +56,9 @@ void assertDuty(Duty expected, Duty actual) {
 
 // A rendered output against a palette colour at full brightness.
 void assertColor(Rgb expected, Duty actual) {
-    assertDuty(render(Pattern::SOLID, expected, 0, FULL), actual);
+    TEST_ASSERT_EQUAL_UINT16(expected.red * DUTY_MAX / UINT8_MAX, actual.red);
+    TEST_ASSERT_EQUAL_UINT16(expected.green * DUTY_MAX / UINT8_MAX, actual.green);
+    TEST_ASSERT_EQUAL_UINT16(expected.blue * DUTY_MAX / UINT8_MAX, actual.blue);
 }
 
 bool isLit(Duty d) { return !d.isDark(); }
@@ -391,7 +393,7 @@ void test_brightness_above_max_is_clamped(void) {
 void test_pulse_peak_equals_solid_at_the_same_brightness(void) {
     for (uint8_t brightness = 0; brightness <= 100; brightness += 5) {
         assertDuty(render(Pattern::SOLID, MAGENTA, 0, brightness),
-                    render(Pattern::PULSE, MAGENTA, 1000, brightness));
+                   render(Pattern::PULSE, MAGENTA, 1000, brightness));
     }
 }
 
