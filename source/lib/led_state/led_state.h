@@ -36,7 +36,8 @@ namespace LedState {
 // baseline - the firmware occupies it at boot and never releases it, so a user
 // colour underneath could never be seen on a healthy device, which would make the
 // whole API inert. Above STATUS and ATTENTION it replaces the ambient indications
-// and nothing else: every layer above it still outranks it.
+// and nothing else: every layer that carries an actual event still
+// outranks it.
 enum class Layer : uint8_t {
     STATUS = 0,    // Ambient status: boot stage, healthy. Always occupied.
     ATTENTION = 1, // Working, but an open issue needs the owner. Below USER: who drives the LED as a light keeps it

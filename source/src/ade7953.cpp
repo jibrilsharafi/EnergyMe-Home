@@ -138,9 +138,10 @@ namespace Ade7953
     static SemaphoreHandle_t _channelDataMutex = NULL;
     static SemaphoreHandle_t _channelWriteMutex = NULL; // Held from the group rule check to the last write it allowed. Taken before the others
 
+    static bool _notResponding = false; // Set once in begin(), before any reader exists
+
     // FreeRTOS task handles and control flags
     static TaskHandle_t _meterReadingTaskHandle = NULL;
-    static bool _notResponding = false; // Set once in begin(), before any reader exists
     static bool _meterReadingTaskShouldRun = false;
     
     static TaskHandle_t _energySaveTaskHandle = NULL;

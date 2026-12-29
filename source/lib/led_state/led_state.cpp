@@ -50,18 +50,20 @@ Rgb _scaleColor(Rgb color, uint8_t brightnessPercent, uint32_t factorPermille) {
     return out;
 }
 
-// Triangle wave over a 2 x half-period cycle, in permille of full.
-uint32_t _pulseFactorPermille(uint64_t elapsedMs) {
-    const uint64_t cycle = elapsedMs % (2 * PULSE_HALF_MS);
-    const uint64_t rising = cycle < PULSE_HALF_MS ? cycle : (2 * PULSE_HALF_MS) - cycle;
-    return (uint32_t)((rising * FULL_PERMILLE) / PULSE_HALF_MS);
+// Triangle wave over a 2 x half-period cycle: 0 up to peak, then back to 0.
+uint32_t _triangle(uint64_t elapsedMs, uint64_t halfPeriodMs, uint32_t peak) {
+    const uint64_t cycle = elapsedMs % (2 * halfPeriodMs);
+    const uint64_t rising = cycle < halfPeriodMs ? cycle : (2 * halfPeriodMs) - cycle;
+    return (uint32_t)((rising * peak) / halfPeriodMs);
 }
 
-// Same triangle, inverted and compressed so it starts at full and never goes dark.
+uint32_t _pulseFactorPermille(uint64_t elapsedMs) {
+    return _triangle(elapsedMs, PULSE_HALF_MS, FULL_PERMILLE);
+}
+
+// Inverted, so it starts at full and never goes dark.
 uint32_t _breatheFactorPermille(uint64_t elapsedMs) {
-    const uint64_t cycle = elapsedMs % (2 * BREATHE_HALF_MS);
-    const uint64_t depth = cycle < BREATHE_HALF_MS ? cycle : (2 * BREATHE_HALF_MS) - cycle;
-    return FULL_PERMILLE - (uint32_t)((depth * (FULL_PERMILLE - BREATHE_MIN_PERMILLE)) / BREATHE_HALF_MS);
+    return FULL_PERMILLE - _triangle(elapsedMs, BREATHE_HALF_MS, FULL_PERMILLE - BREATHE_MIN_PERMILLE);
 }
 
 uint32_t _factorPermille(Pattern pattern, uint64_t elapsedMs) {
