@@ -138,6 +138,8 @@ namespace Ade7953
     static SemaphoreHandle_t _channelDataMutex = NULL;
     static SemaphoreHandle_t _channelWriteMutex = NULL; // Held from the group rule check to the last write it allowed. Taken before the others
 
+    static bool _notResponding = false; // Set once in begin(), before any reader exists
+
     // FreeRTOS task handles and control flags
     static TaskHandle_t _meterReadingTaskHandle = NULL;
     static bool _meterReadingTaskShouldRun = false;
@@ -415,6 +417,7 @@ namespace Ade7953
 
         if (!_verifyCommunication()) {
             LOG_ERROR("Failed to communicate with ADE7953");
+            _notResponding = true;
             return false;
         }
         LOG_DEBUG("Communication with ADE7953 verified");
@@ -462,6 +465,8 @@ namespace Ade7953
 
         return true;
     }
+
+    bool isNotResponding() { return _notResponding; }
 
     void stop() {
         LOG_DEBUG("Stopping ADE7953...");

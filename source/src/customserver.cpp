@@ -4755,8 +4755,8 @@ namespace CustomServer
             _sendJsonResponse(request, doc);
         });
 
-        // Set the user layer. It sits just above the ambient status layer, so it
-        // replaces the healthy indication but is still overridden by anything
+        // Set the user layer. It sits just above the ambient layers, so it
+        // replaces the healthy and needs-attention indications but is still overridden by anything
         // eventful, and it is deliberately not persisted: a device must not boot
         // into a colour that hides its own status.
         static AsyncCallbackJsonWebHandler *setLedColorHandler = new AsyncCallbackJsonWebHandler(

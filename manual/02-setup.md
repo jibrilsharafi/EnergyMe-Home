@@ -38,7 +38,7 @@ From **Connect it to WiFi**, the device scans for nearby networks and lists them
 2. Enter your Wi-Fi password (leave it blank for an open network).
 3. Optional: if the network has no DHCP server, open **Advanced: static IP** and enter the IP address, subnet mask and gateway. DNS is optional and defaults to the gateway. DHCP auto-recovery stays on. On a Home Pro, a second section, **Advanced: static IP for the Ethernet port**, does the same for the cable; the meter then restarts once to apply it.
 4. Tap **Connect**.
-5. The device joins your home network without restarting. The page reports the address to use afterwards, and the LED stops blinking blue and settles to **solid green** once connected.
+5. The device joins your home network without restarting. The page reports the address to use afterwards, and the LED stops blinking blue and settles to **green** (a slow, gentle fade) once connected.
 
 > **ⓘ NOTE: The setup network drops for a few seconds**  
 > To join your Wi-Fi, the meter has to move its own network to the same radio channel as your router (the chip has one radio and can't run its own network and your router's network on two different channels at once), so `EnergyMe-<DEVICE_ID>` disappears briefly right after you tap **Connect**. This is expected. Stay on the setup page; most phones rejoin on their own, and the page keeps waiting for the result. If it reports a failure, it shows the reason your router gave, such as a wrong password.

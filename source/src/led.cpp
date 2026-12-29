@@ -138,12 +138,13 @@ namespace Led
 
     uint8_t getBrightness() { return _brightness; }
 
-    void setPattern(LedState::Layer layer, LedPattern pattern, Color color, uint64_t durationMs,
+    bool setPattern(LedState::Layer layer, LedPattern pattern, Color color, uint64_t durationMs,
                     uint32_t seed)
     {
-        if (!acquireMutex(&_tableMutex, LED_MUTEX_TIMEOUT_MS)) { return; }
+        if (!acquireMutex(&_tableMutex, LED_MUTEX_TIMEOUT_MS)) { return false; }
         LedState::set(_table, layer, pattern, color, millis64(), durationMs, seed);
         releaseMutex(&_tableMutex);
+        return true;
     }
 
     void setPattern(LedPattern pattern, Color color, LedPriority priority, uint64_t durationMs)
@@ -151,11 +152,12 @@ namespace Led
         setPattern(_layerForPriority(priority), pattern, color, durationMs);
     }
 
-    void clearLayer(LedState::Layer layer)
+    bool clearLayer(LedState::Layer layer)
     {
-        if (!acquireMutex(&_tableMutex, LED_MUTEX_TIMEOUT_MS)) { return; }
+        if (!acquireMutex(&_tableMutex, LED_MUTEX_TIMEOUT_MS)) { return false; }
         LedState::release(_table, layer);
         releaseMutex(&_tableMutex);
+        return true;
     }
 
     void clearPattern(LedPriority priority) { clearLayer(_layerForPriority(priority)); }

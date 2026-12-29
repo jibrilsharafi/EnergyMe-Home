@@ -761,7 +761,7 @@ namespace CustomWifi
     // Note: printDeviceStatusDynamic() removed to avoid flash I/O from this task
 
     Led::clearPattern(Led::PRIO_MEDIUM); // Release the network layer; healthy status shows through
-    Led::setGreen(Led::PRIO_NORMAL);
+    Led::showHealthy();
     LOG_INFO("WiFi up: SSID %s | IP %s | Gateway %s | Subnet %s | DNS %s | MAC %s | %d dBm | channel %d | %s",
              WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(), WiFi.gatewayIP().toString().c_str(),
              WiFi.subnetMask().toString().c_str(), WiFi.dnsIP(0).toString().c_str(),

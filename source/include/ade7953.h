@@ -596,6 +596,7 @@ namespace Ade7953
         uint8_t interruptPin);
     bool _initializeAde7953(bool &retFlag);
     void stop();
+    bool isNotResponding(); // The IC did not answer at boot, so nothing is measured until a restart
 
 
     // Register operations

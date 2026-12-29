@@ -12,24 +12,28 @@ The layers, from lowest to highest priority, SHALL be:
 | Layer | Priority | Owner |
 |---|---|---|
 | `status` | 0 | Ambient operating status (boot stage, healthy) |
-| `user` | 1 | REST API / automations |
-| `network` | 2 | WiFi and connectivity state |
-| `alert` | 3 | Button feedback, updates, recoverable faults |
-| `critical` | 4 | Safe mode, factory reset, unrecoverable faults |
+| `attention` | 1 | Issue registry: working, but an open issue needs the owner |
+| `user` | 2 | REST API / automations |
+| `network` | 3 | WiFi and connectivity state |
+| `fault` | 4 | Issue registry: the device is not measuring |
+| `alert` | 5 | Button feedback, updates, recoverable faults |
+| `critical` | 6 | Safe mode, factory reset, unrecoverable faults |
 
-`status` is the ambient baseline: the device occupies it during boot and does not release it in normal operation. `user` therefore SHALL sit above `status`, so that a user-set indication replaces the steady operating indication, while every layer that carries an event still overrides it.
+`status` is the ambient baseline: the device occupies it during boot and does not release it in normal operation. `user` therefore SHALL sit above `status` and `attention`, so that a user-set indication replaces the ambient ones, while every layer above it still overrides it.
+
+A healthy device SHALL show breathing green on `status`.
 
 Setting an indication SHALL affect only the addressed layer. It SHALL NOT evict, delay, reorder, or discard the indication held by any other layer.
 
 #### Scenario: Highest occupied layer is displayed
 
-- **WHEN** the `status` layer holds solid green and the `network` layer holds pulsing blue
+- **WHEN** the `status` layer holds breathing green and the `network` layer holds pulsing blue
 - **THEN** the LED shows pulsing blue
 
 #### Scenario: A lower layer keeps its indication while overridden
 
-- **WHEN** the `status` layer holds solid green, the `critical` layer is then set to fast-blinking red, and the `critical` layer is later released
-- **THEN** the LED shows fast-blinking red while `critical` is occupied, and returns to solid green on release, without the owner of `status` re-asserting it
+- **WHEN** the `status` layer holds breathing green, the `critical` layer is then set to fast-blinking red, and the `critical` layer is later released
+- **THEN** the LED shows fast-blinking red while `critical` is occupied, and returns to breathing green on release, without the owner of `status` re-asserting it
 
 #### Scenario: A lower-priority indication is never dropped or deferred
 
@@ -49,13 +53,13 @@ Releasing an unoccupied layer SHALL be a no-op. When no layer is occupied, the L
 
 #### Scenario: Release reveals the layer below
 
-- **WHEN** `status` holds solid green, `network` holds pulsing blue, and `network` is released
-- **THEN** the LED shows solid green
+- **WHEN** `status` holds breathing green, `network` holds pulsing blue, and `network` is released
+- **THEN** the LED shows breathing green
 
 #### Scenario: Duration expiry releases the layer
 
-- **WHEN** the `alert` layer is set to fast-blinking green for 2000 ms while `status` holds solid green
-- **THEN** the LED shows fast-blinking green for 2000 ms and then solid green
+- **WHEN** the `alert` layer is set to fast-blinking green for 2000 ms while `status` holds breathing green
+- **THEN** the LED shows fast-blinking green for 2000 ms and then breathing green
 
 #### Scenario: Duration is measured from when the indication was set
 
@@ -79,6 +83,7 @@ The LED SHALL support the following patterns, each rendered from the layer's col
 | `blink_fast` | 250 ms on, 250 ms off |
 | `pulse` | Smooth fade up over 1000 ms, fade down over 1000 ms |
 | `double_blink` | 100 ms on, 100 ms off, 100 ms on, then 900 ms off |
+| `breathe` | Smooth fade from full to 60% of the configured brightness over 2000 ms, and back over 2000 ms; never dark |
 | `disco` | Continuously lit; the colour changes every 120 ms to a pseudo-random choice, ignoring the layer's colour |
 
 A pattern's phase SHALL start when the indication is set on its layer, and SHALL be sampled often enough that no on or off segment of any supported pattern is skipped or visibly mistimed.
@@ -129,7 +134,7 @@ The `disco` colour sequence SHALL be a deterministic function of the indication'
 
 Configured brightness SHALL be a persisted percentage from 0 to 100 that scales every rendered colour. It SHALL be applied exactly once per rendered colour.
 
-An indication on the `critical` or `alert` layer SHALL be rendered at no less than a fixed per-layer visibility floor, so that an indication the user must see is not silenced by a configured brightness of 0. The `critical` floor SHALL be higher than the `alert` floor. A floor SHALL only raise the rendered brightness, never lower it, SHALL apply only while that layer is the one being rendered, and SHALL NOT modify the persisted brightness value.
+An indication on the `critical`, `fault` or `alert` layer SHALL be rendered at no less than a fixed per-layer visibility floor, so that an indication the user must see is not silenced by a configured brightness of 0. The `critical` and `fault` floors SHALL be higher than the `alert` floor. A floor SHALL only raise the rendered brightness, never lower it, SHALL apply only while that layer is the one being rendered, and SHALL NOT modify the persisted brightness value.
 
 #### Scenario: Brightness scales output
 
@@ -153,13 +158,40 @@ An indication on the `critical` or `alert` layer SHALL be rendered at no less th
 
 #### Scenario: The floor does not leak to other layers
 
-- **WHEN** brightness is 0 and a `status` or `user` indication is displayed
+- **WHEN** brightness is 0 and a `status`, `attention` or `user` indication is displayed
 - **THEN** the LED is dark
 
 #### Scenario: Brightness out of range is rejected
 
 - **WHEN** a brightness above 100 is submitted
 - **THEN** the request is rejected and the stored brightness is unchanged
+
+### Requirement: Issues drive the LED
+
+The LED SHALL show open issues from the issue registry, and from no other source, according to a per-code signal stated in the issue catalog:
+
+| Signal | Indication | Issues |
+|---|---|---|
+| Fault | `fault` layer, fast-blinking red | `ade7953_not_responding`, `ade7953_read_failures` |
+| Attention | `attention` layer, solid yellow | `cloud_mqtt_disconnected` once active for one hour, `channel_polarity_mismatch`, `over_temperature` |
+| None | nothing | every other code |
+
+A fault SHALL be shown for as long as its condition holds, acknowledged or not. An attention SHALL be shown only while its condition holds and it has not been acknowledged.
+
+#### Scenario: Acknowledging an attention issue
+
+- **WHEN** a channel polarity mismatch is active and the user acknowledges it
+- **THEN** the LED returns to breathing green while the issue stays listed
+
+#### Scenario: Short cloud outage
+
+- **WHEN** the cloud connection is down for less than one hour while the network link is up
+- **THEN** the LED stays green
+
+#### Scenario: Meter IC not responding at boot
+
+- **WHEN** the ADE7953 does not answer during boot, outside a recovery boot
+- **THEN** an `ade7953_not_responding` issue is raised and the LED blinks red until the device restarts, even if the issue is acknowledged
 
 ### Requirement: Read current LED state
 
@@ -208,13 +240,13 @@ For `pattern` of `disco`, `duration_ms` SHALL default to 15000 ms when absent or
 
 The device SHALL expose `DELETE /api/v1/led/color`, which releases the `user` layer.
 
-The `user` layer SHALL sit above `status` and below every other layer, so any event-carrying indication overrides it while active and the user colour reappears when that layer is released.
+The `user` layer SHALL sit above `status` and `attention` and below every other layer, so any event-carrying indication overrides it while active and the user colour reappears when that layer is released.
 
 The `user` layer SHALL NOT be persisted across reboots.
 
 #### Scenario: Setting a user colour on a healthy device
 
-- **WHEN** `PUT /api/v1/led/color` is called with `{"red": 255, "green": 0, "blue": 255}` while the device is healthy and the `status` layer holds solid green
+- **WHEN** `PUT /api/v1/led/color` is called with `{"red": 255, "green": 0, "blue": 255}` while the device is healthy and the `status` layer holds breathing green
 - **THEN** the LED shows solid magenta and `GET /api/v1/led` reports layer `user`
 
 #### Scenario: Suppressing the ambient indication

@@ -71,9 +71,12 @@ void test_highest_occupied_layer_wins(void) {
     assertColor(BLUE, active.color);
 }
 
-void test_layer_order_is_status_user_network_alert_critical(void) {
+void test_layer_order(void) {
     Table table = healthy();
     TEST_ASSERT_EQUAL(Layer::STATUS, resolve(table, 0).layer);
+
+    set(table, Layer::ATTENTION, Pattern::SOLID, Colors::YELLOW, 0, 0);
+    TEST_ASSERT_EQUAL(Layer::ATTENTION, resolve(table, 0).layer);
 
     // USER above STATUS, not below it. The firmware occupies STATUS at boot and
     // never releases it, so a user colour underneath could never be seen.
@@ -82,6 +85,9 @@ void test_layer_order_is_status_user_network_alert_critical(void) {
 
     set(table, Layer::NETWORK, Pattern::SOLID, BLUE, 0, 0);
     TEST_ASSERT_EQUAL(Layer::NETWORK, resolve(table, 0).layer);
+
+    set(table, Layer::FAULT, Pattern::BLINK_FAST, RED, 0, 0);
+    TEST_ASSERT_EQUAL(Layer::FAULT, resolve(table, 0).layer);
 
     set(table, Layer::ALERT, Pattern::SOLID, RED, 0, 0);
     TEST_ASSERT_EQUAL(Layer::ALERT, resolve(table, 0).layer);
@@ -541,6 +547,22 @@ void test_button_press_release_reveals_underlying_status(void) {
     assertColor(GREEN, resolve(table, 200).color);
 }
 
+// --- Breathe ----------------------------------------------------------------------
+
+void test_breathe_fades_between_full_and_its_floor(void) {
+    assertColor(render(Pattern::SOLID, GREEN, 0, 50), render(Pattern::BREATHE, GREEN, 0, 50));
+    assertColor(render(Pattern::SOLID, GREEN, 0, 30), render(Pattern::BREATHE, GREEN, BREATHE_HALF_MS, 50));
+    assertColor(render(Pattern::SOLID, GREEN, 0, 50), render(Pattern::BREATHE, GREEN, 2 * BREATHE_HALF_MS, 50));
+}
+
+void test_breathe_is_never_dark_unless_brightness_is_zero(void) {
+    for (uint64_t t = 0; t < 2 * BREATHE_HALF_MS; t += TICK_MS) {
+        TEST_ASSERT_TRUE(isOn(Pattern::BREATHE, t));
+        TEST_ASSERT_TRUE(isLit(render(Pattern::BREATHE, GREEN, t, 1)));
+        TEST_ASSERT_FALSE(isLit(render(Pattern::BREATHE, GREEN, t, 0)));
+    }
+}
+
 // --- Disco --------------------------------------------------------------------------
 
 namespace {
@@ -673,7 +695,7 @@ int main(int, char **) {
 
     RUN_TEST(test_empty_table_renders_dark);
     RUN_TEST(test_highest_occupied_layer_wins);
-    RUN_TEST(test_layer_order_is_status_user_network_alert_critical);
+    RUN_TEST(test_layer_order);
     RUN_TEST(test_writing_a_lower_layer_does_not_disturb_the_visible_one);
     RUN_TEST(test_lower_layer_writes_are_never_dropped_under_an_indefinite_critical);
     RUN_TEST(test_same_layer_write_replaces_rather_than_queues);
@@ -717,6 +739,9 @@ int main(int, char **) {
     RUN_TEST(test_user_colour_is_overridden_by_events_and_returns);
     RUN_TEST(test_user_off_suppresses_the_ambient_status);
     RUN_TEST(test_button_press_release_reveals_underlying_status);
+
+    RUN_TEST(test_breathe_fades_between_full_and_its_floor);
+    RUN_TEST(test_breathe_is_never_dark_unless_brightness_is_zero);
 
     RUN_TEST(test_disco_is_reproducible_for_the_same_seed);
     RUN_TEST(test_disco_diverges_for_different_seeds);

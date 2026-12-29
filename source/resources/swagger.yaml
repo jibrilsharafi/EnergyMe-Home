@@ -3195,9 +3195,11 @@ paths:
       summary: Get current LED state
       description: >
         Report what the LED is showing right now. The LED is driven by priority
-        layers (`status` < `user` < `network` < `alert` < `critical`); the highest
+        layers (`status` < `attention` < `user` < `network` < `fault` < `alert` <
+        `critical`); the highest
         occupied layer wins and `layer` names it. `status` is the ambient baseline
-        the device always holds, so a user colour sits directly above it. Both
+        the device always holds; `attention` (solid yellow) and `fault` (blinking red)
+        follow the open issues of `/api/v1/system/issues`. Both
         `layer` and `remaining_ms` are null when no layer is occupied and when the
         indication is indefinite, respectively.
       tags:
@@ -3212,12 +3214,12 @@ paths:
                 properties:
                   pattern:
                     type: string
-                    enum: ["off", solid, blink_slow, blink_fast, pulse, double_blink]
+                    enum: ["off", solid, blink_slow, blink_fast, pulse, double_blink, disco, breathe]
                     example: pulse
                   layer:
                     type: string
                     nullable: true
-                    enum: [status, user, network, alert, critical]
+                    enum: [status, attention, user, network, fault, alert, critical]
                     description: Layer owning the indication, or null when the LED is idle
                     example: network
                   color:
@@ -3253,9 +3255,9 @@ paths:
       summary: Set the user LED colour
       description: >
         Drive the LED from an automation. This writes the `user` layer, which sits
-        directly above the ambient `status` layer: it replaces the steady healthy
-        indication, and every eventful layer above it (`network`, `alert`,
-        `critical`) still overrides it while active, after which the user colour
+        above the ambient `status` and `attention` layers: it replaces the healthy
+        and the needs-attention indications, and every layer above it (`network`,
+        `fault`, `alert`, `critical`) still overrides it while active, after which the user colour
         reappears. Sending `pattern: "off"` keeps the layer occupied and dark, which
         is how an automation suppresses the ambient status colour. The user layer is
         not persisted and is empty after a reboot.
@@ -3277,7 +3279,7 @@ paths:
                 blue: { type: integer, minimum: 0, maximum: 255, example: 255 }
                 pattern:
                   type: string
-                  enum: ["off", solid, blink_slow, blink_fast, pulse, double_blink, disco]
+                  enum: ["off", solid, blink_slow, blink_fast, pulse, double_blink, disco, breathe]
                   default: solid
                   description: >
                     `disco` steps through saturated colours every 120 ms and is always
@@ -5177,4 +5179,4 @@ components:
           type: number
           format: float
           description: Accumulated apparent energy in VAh
-          example: 12356.8
+          example: 12356.8

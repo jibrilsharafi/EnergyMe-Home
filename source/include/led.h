@@ -52,9 +52,9 @@ namespace Led {
     // Priority constants. Kept as the public spelling for the ~40 existing call
     // sites; layerForPriority() maps them onto LedState::Layer.
     //
-    // There is deliberately no PRIO_* for the user layer. It is not part of this
-    // scale - it sits between STATUS and NETWORK - and reaching it goes through the
-    // Layer overload of setPattern(), which is what the API handlers use.
+    // There is deliberately no PRIO_* for the attention, user and fault layers. They
+    // are reached through the Layer overload of setPattern(), each by its only owner:
+    // the issue registry (attention, fault) and the API handlers (user).
     const LedPriority PRIO_NORMAL = 1;      // Normal operation status
     const LedPriority PRIO_MEDIUM = 5;      // Network/connection status
     const LedPriority PRIO_URGENT = 10;     // Updates, errors, critical states
@@ -80,13 +80,14 @@ namespace Led {
     inline bool isBrightnessValid(uint8_t brightness) { return brightness <= LED_MAX_BRIGHTNESS_PERCENT; }
 
     // Writes one layer, replacing what it held. Never affects another layer.
+    // Returns false when the write was dropped (layer table busy).
     // seed is read by DISCO only.
-    void setPattern(LedState::Layer layer, LedPattern pattern, Color color, uint64_t durationMs = 0,
+    bool setPattern(LedState::Layer layer, LedPattern pattern, Color color, uint64_t durationMs = 0,
                     uint32_t seed = 0);
     void setPattern(LedPattern pattern, Color color, LedPriority priority = 1, uint64_t durationMs = 0);
 
     // Frees a layer, revealing the highest-priority layer still occupied.
-    void clearLayer(LedState::Layer layer);
+    bool clearLayer(LedState::Layer layer);
     void clearPattern(LedPriority priority);
 
     Snapshot getState();
@@ -100,6 +101,9 @@ namespace Led {
     inline void setCyan(LedPriority priority = 1) { setPattern(LedPattern::SOLID, Colors::CYAN, priority); }
     inline void setOrange(LedPriority priority = 1) { setPattern(LedPattern::SOLID, Colors::ORANGE, priority); }
     inline void setWhite(LedPriority priority = 1) { setPattern(LedPattern::SOLID, Colors::WHITE, priority); }
+
+    // Everything works: the one indication of a healthy device
+    inline void showHealthy() { setPattern(LedPattern::BREATHE, Colors::GREEN, PRIO_NORMAL); }
 
     // Pattern convenience functions
     inline void blinkOrangeFast(LedPriority priority = 1, uint64_t durationMs = 0) { setPattern(LedPattern::BLINK_FAST, Colors::ORANGE, priority, durationMs); }

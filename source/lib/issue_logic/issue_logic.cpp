@@ -12,13 +12,19 @@ namespace IssueLogic {
 struct CodeDescriptor {
     const char* str;
     Severity severity;
+    LedSignal led = LedSignal::None;
+    uint64_t ledDelayMs = 0; // Active for this long before the LED shows it
 };
+
+// Energy is buffered for days while offline, so a router restart or a short line fault
+// is not worth a colour.
+static constexpr uint64_t CLOUD_LED_DELAY_MS = 60ULL * 60 * 1000;
 
 static constexpr CodeDescriptor CODE_TABLE[] = {
     {"ct_polarity_flipped",         Severity::Info},    // Code::CtPolarityFlipped
-    {"channel_polarity_mismatch",   Severity::Error},   // Code::ChannelPolarityMismatch
+    {"channel_polarity_mismatch",   Severity::Error, LedSignal::Attention},   // Code::ChannelPolarityMismatch
     {"custom_mqtt_connect_failed",  Severity::Warning}, // Code::CustomMqttConnectFailed
-    {"cloud_mqtt_disconnected",     Severity::Warning}, // Code::CloudMqttDisconnected
+    {"cloud_mqtt_disconnected",     Severity::Warning, LedSignal::Attention, CLOUD_LED_DELAY_MS}, // Code::CloudMqttDisconnected
     {"influxdb_upload_failing",     Severity::Warning}, // Code::InfluxDbUploadFailing
     {"ntp_not_synced",              Severity::Warning}, // Code::NtpNotSynced
     {"panic_reboot",                Severity::Warning}, // Code::PanicReboot
@@ -27,10 +33,11 @@ static constexpr CodeDescriptor CODE_TABLE[] = {
     {"littlefs_near_full",          Severity::Warning}, // Code::LittleFsNearFull
     {"voltage_out_of_range",        Severity::Warning}, // Code::VoltageOutOfRange
     {"grid_frequency_out_of_range", Severity::Warning}, // Code::GridFrequencyOutOfRange
-    {"ade7953_read_failures",       Severity::Warning}, // Code::Ade7953ReadFailures
+    {"ade7953_read_failures",       Severity::Warning, LedSignal::Fault}, // Code::Ade7953ReadFailures
     {"auth_brute_force",            Severity::Warning}, // Code::AuthBruteForce
-    {"over_temperature",            Severity::Warning}, // Code::OverTemperature
+    {"over_temperature",            Severity::Warning, LedSignal::Attention}, // Code::OverTemperature
     {"recovery_mode_active",        Severity::Error},   // Code::RecoveryModeActive
+    {"ade7953_not_responding",      Severity::Error, LedSignal::Fault}, // Code::Ade7953NotResponding
 };
 static_assert(sizeof(CODE_TABLE) / sizeof(CODE_TABLE[0]) == (size_t)Code::Count,
               "every IssueLogic::Code needs a CODE_TABLE row");
@@ -52,6 +59,14 @@ const char* severityToString(Severity severity) {
 Severity codeSeverity(Code code) {
     if ((uint8_t)code >= (uint8_t)Code::Count) return Severity::Warning;
     return CODE_TABLE[(uint8_t)code].severity;
+}
+
+LedSignal ledSignal(Code code, State state, uint64_t activeForMs) {
+    if ((uint8_t)code >= (uint8_t)Code::Count || !isActive(state)) return LedSignal::None;
+    const CodeDescriptor& descriptor = CODE_TABLE[(uint8_t)code];
+    if (activeForMs < descriptor.ledDelayMs) return LedSignal::None;
+    if (descriptor.led == LedSignal::Attention && state == State::ActiveAcked) return LedSignal::None;
+    return descriptor.led;
 }
 
 Transition step(State current, bool conditionTrue) {
