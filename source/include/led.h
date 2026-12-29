@@ -23,7 +23,6 @@
 
 #define INVALID_PIN 255 // Used for initialization of pins
 #define DEFAULT_LED_BRIGHTNESS_PERCENT 75 // Default brightness percentage
-#define LED_RESOLUTION 8 // Resolution for PWM, 8 bits (0-255)
 #define LED_FREQUENCY 5000 // Frequency for PWM, in Hz. Quite standard
 
 constexpr uint8_t LED_MAX_BRIGHTNESS_PERCENT = LedState::MAX_BRIGHTNESS_PERCENT;

@@ -120,6 +120,19 @@ inline bool operator==(const Rgb &a, const Rgb &b) {
 }
 inline bool operator!=(const Rgb &a, const Rgb &b) { return !(a == b); }
 
+// What the pins are driven to. Finer than Rgb so that a fade stays smooth when dimmed:
+// with 8 bits, a breathe at 2% brightness has only 3 levels.
+constexpr uint8_t DUTY_BITS = 12;
+constexpr uint16_t DUTY_MAX = (1U << DUTY_BITS) - 1;
+
+struct Duty {
+    uint16_t red = 0;
+    uint16_t green = 0;
+    uint16_t blue = 0;
+
+    bool isDark() const { return red == 0 && green == 0 && blue == 0; }
+};
+
 // Lives here rather than in the firmware header so the host tests can use the same
 // palette the device does.
 namespace Colors {
@@ -161,7 +174,7 @@ struct Active {
 // One render pass: what is showing, and what the pins should be driven to.
 struct Frame {
     Active active;
-    Rgb output;
+    Duty output;
     bool isOn = false;  // waveform is in an on phase (independent of the colour)
 };
 
@@ -195,7 +208,7 @@ Frame step(Table &table, uint64_t nowMs, uint8_t configuredBrightnessPercent);
 bool expire(Table &table, uint64_t nowMs);          // frees elapsed slots, true if any
 Active resolve(const Table &table, uint64_t nowMs); // does not expire - call expire() first
 bool isOn(Pattern pattern, uint64_t elapsedMs);
-Rgb render(Pattern pattern, Rgb color, uint64_t elapsedMs, uint8_t brightnessPercent);
+Duty render(Pattern pattern, Rgb color, uint64_t elapsedMs, uint8_t brightnessPercent);
 
 // The DISCO colour for one instant, before brightness. Deterministic in (seed,
 // elapsedMs) alone, so the same seed always replays the same sequence and the whole

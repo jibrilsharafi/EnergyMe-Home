@@ -26,7 +26,7 @@ namespace Led
     static LedState::Table _table;
     static SemaphoreHandle_t _tableMutex = nullptr;
 
-    static void _setHardwareColor(const LedState::Rgb &color);
+    static void _setHardwareColor(const LedState::Duty &color);
     static void _ledTask(void *parameter);
     static bool _loadConfiguration();
     static void _saveConfiguration();
@@ -51,16 +51,16 @@ namespace Led
         pinMode(_greenPin, OUTPUT);
         pinMode(_bluePin, OUTPUT);
 
-        ledcAttach(_redPin, LED_FREQUENCY, LED_RESOLUTION);
-        ledcAttach(_greenPin, LED_FREQUENCY, LED_RESOLUTION);
-        ledcAttach(_bluePin, LED_FREQUENCY, LED_RESOLUTION);
+        ledcAttach(_redPin, LED_FREQUENCY, LedState::DUTY_BITS);
+        ledcAttach(_greenPin, LED_FREQUENCY, LedState::DUTY_BITS);
+        ledcAttach(_bluePin, LED_FREQUENCY, LedState::DUTY_BITS);
 
         _loadConfiguration();
 
         if (!createMutexIfNeeded(&_tableMutex)) { return; }
 
         LedState::releaseAll(_table);
-        _setHardwareColor(LedState::Colors::OFF); // Deterministic pins before the first render
+        _setHardwareColor(LedState::Duty{}); // Deterministic pins before the first render
 
         LOG_DEBUG("Starting LED task with %d bytes stack", LED_TASK_STACK_SIZE);
 
@@ -174,14 +174,14 @@ namespace Led
 
         snapshot.valid = true;
         snapshot.active = frame.active;
-        snapshot.isLit = frame.isOn && frame.output != LedState::Colors::OFF;
+        snapshot.isLit = frame.isOn && !frame.output.isDark();
 
         return snapshot;
     }
 
     // Writes the already-rendered colour. Brightness is applied by LedState::render()
     // and must not be applied again here.
-    static void _setHardwareColor(const LedState::Rgb &color)
+    static void _setHardwareColor(const LedState::Duty &color)
     {
         if (_redPin == INVALID_PIN || _greenPin == INVALID_PIN || _bluePin == INVALID_PIN) { return; }
 
