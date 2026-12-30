@@ -22,8 +22,8 @@
 #define MAX_QUICK_RESTARTS 5
 #endif
 
-// Uptime after which the consecutive crash counters reset and the boot-loop ladder
-// (bootrecovery.h) stops counting this boot as unstable
+// Uptime after which, once setup() has ended, the consecutive crash counters reset and the
+// boot-loop ladder (bootrecovery.h) stops counting this boot as unstable
 #define COUNTERS_RESET_TIMEOUT (180 * 1000)
 
 // Safe mode protection against infinite restart loops
@@ -31,10 +31,9 @@
 #define SAFE_MODE_MIN_UPTIME (5 * 60 * 1000) // Minimum uptime in safe mode before allowing restarts (5 minutes)
 #define SAFE_MODE_DISABLE_TIMEOUT (30 * 60 * 1000) // Automatically disable safe mode after this time if stable (30 minutes)
 #define MIN_UPTIME_BEFORE_RESTART (30 * 1000) // Minimum uptime required before allowing any restart (30 seconds)
-
-#define CRASH_RESET_TASK_NAME "crash_reset_task"
-#define CRASH_RESET_TASK_STACK_SIZE (6 * 1024) // PLEASE: never put below this as even a single log will exceed 1024 kB easily.. We don't need to optimize so much :)
-#define CRASH_RESET_TASK_PRIORITY 1 // This does not need to be high priority since it will only reset a counter and not do any heavy work
+#define SAFE_MODE_TASK_NAME "safe_mode_task"
+#define SAFE_MODE_TASK_STACK_SIZE (6 * 1024) // PLEASE: never put below this as even a single log will exceed 1024 kB easily.. We don't need to optimize so much :)
+#define SAFE_MODE_TASK_PRIORITY 1
 
 // The coredump partition is a single-slot, fixed-size buffer that the next
 // crash overwrites, so a dump left there is lost the moment the device crashes
@@ -139,6 +138,7 @@ namespace CrashMonitor {
     bool removeArchivedCrash(const char* baseName);
     uint32_t clearArchivedCrashes();
 
-    // Task information
-    TaskInfo getTaskInfo();
+    // Clears the consecutive crash counters after COUNTERS_RESET_TIMEOUT. From the maintenance task: a boot is stable
+    // only if it got to the end of setup(), not if it hangs before
+    void checkStableBoot();
 }

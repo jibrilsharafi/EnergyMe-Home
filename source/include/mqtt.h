@@ -43,26 +43,31 @@
 
 // AWS IoT Jobs OTA constants
 #define OTA_TASK_NAME "ota_task"
-#define OTA_TASK_STACK_SIZE (12 * 1024) // Has to be big to allow for the presigned S3 URL to be handled
+#define OTA_TASK_STACK_SIZE (8 * 1024) // Around 4 kB used, with a presigned S3 URL too. It has to be free in one block, which is what a Home Pro lacks
 #define OTA_TASK_PRIORITY 5
 #define OTA_HTTPS_BUFFER_SIZE_TX (2 * 1024)
 #define OTA_PRESIGNED_URL_BUFFER_SIZE (4 * 1024) // The presigned S3 URL can be very long
 #define OTA_SIGNATURE_HASH_CHUNK_SIZE 4096 // Chunk size for streaming the downloaded partition through SHA-256 before signature verification
 #define MQTT_OTA_SIZE_REPORT_UPDATE (128 * 1024)
 
-// OTA download retry schedule. The presigned S3 URL is minted when the device
-// picks up the job and lives 60 min, so the whole schedule has to fit inside
-// that from the moment the download starts. Delays are 2, 4, 8 and 15 min
-// (the fourth doubling is clamped), i.e. 29 min of waiting; with the attempts
-// themselves the worst case lands near 44 min, leaving ~15 min of margin.
-// There is deliberately no elapsed-time guard on the total; see _otaTask for
-// how a URL that has expired mid-schedule is detected and cut short instead.
-#define OTA_DOWNLOAD_MAX_ATTEMPTS 5
+// OTA download retry schedule, for each start of a job (see OTA_MAX_STARTS). The presigned S3 URL is minted when the
+// device picks up the job, so each start has a new one. The cloud gives a job 60 min in total.
+#define OTA_DOWNLOAD_MAX_ATTEMPTS 3
 #define OTA_DOWNLOAD_RETRY_INITIAL_INTERVAL (2 * 60 * 1000)
 #define OTA_DOWNLOAD_RETRY_MAX_INTERVAL (15 * 60 * 1000)
 #define OTA_DOWNLOAD_RETRY_MULTIPLIER 2
 // Widest value is "<bytes>/<bytes>"; AWS caps a statusDetails value at 1024.
 #define OTA_STATUS_DETAIL_VALUE_BUFFER_SIZE 24
+
+// No failure may leave the meter without updates, whatever the cause: missing memory, a stuck task or connection, a
+// crash. A start that does not install the firmware ends in a restart, and the same job starts again. The count of the
+// starts is saved before each one, so it also covers the reboots nobody asked for. The second start happens in an update
+// boot: the web server and the local integrations do not run and leave their memory to the update. After the last start
+// the job is reported as failed, so that it can be sent again.
+#define OTA_MAX_STARTS 3
+#define MQTT_PREFERENCES_OTA_STARTS_KEY "ota_job_starts"
+#define OTA_DOWNLOAD_STALL_TIMEOUT (60 * 1000) // The HTTP client waits forever for a server that goes silent
+#define OTA_NO_PROGRESS_TIMEOUT (5 * 60 * 1000) // Then the meter restarts
 
 // OTA validation constants
 #define OTA_VALIDATION_TASK_NAME "ota_validation_task"
@@ -72,15 +77,20 @@
 #define OTA_VALIDATION_CHECK_INTERVAL (10 * 1000) // Check periodically during validation period
 #define OTA_FINAL_STATUS_RETRY_INTERVAL (15 * 1000) // Retry a terminal job status lost to an MQTT outage
 #define OTA_FINAL_STATUS_RETRY_WINDOW (60 * 60 * 1000) // Matches the jobs' inProgressTimeoutInMinutes, after which AWS marks them TIMED_OUT
+#define OTA_JOB_ID_BUFFER_SIZE (64 + 1) // The longest id that AWS IoT allows
 #define MQTT_PREFERENCES_OTA_JOB_ID_KEY "ota_job_id"
 #define MQTT_PREFERENCES_OTA_PENDING_KEY "ota_pending"
 #define MQTT_PREFERENCES_OTA_EXPECTED_SHA256_KEY "ota_sha256" // Expected firmware SHA256 for validation
 
-// Cloud clock check: a jobs/get request, whose response carries the server time over the
-// authenticated session. The client token, echoed back, tells it from the job list request
-// and carries the send time.
-#define CLOUD_CLOCK_CHECK_INTERVAL (60 * 60 * 1000)
-#define CLOUD_CLOCK_CHECK_RETRY_INTERVAL (10 * 60 * 1000)
+// The periodic request of the jobs. It is what keeps the meter updatable: a job message that got lost comes back with the
+// next answer, and a meter that gets no answer for too long restarts, whatever broke (connection, subscription, task,
+// certificates). The restart does nothing for a WAN outage, and without an RTC it can cost the valid clock the offline
+// energy buffer depends on - hence a full day.
+// The answer also carries the server time, to check the clock. The client token, echoed back, carries the send time.
+#define CLOUD_JOBS_REQUEST_INTERVAL (60 * 60 * 1000)
+#define CLOUD_JOBS_REQUEST_RETRY_INTERVAL (10 * 60 * 1000) // Without an answer
+#define CLOUD_JOBS_REQUEST_UNFINISHED_INTERVAL (60 * 1000) // With a job that has to start again
+#define CLOUD_MAX_SILENCE_BEFORE_RESTART_MS (24ULL * 60 * 60 * 1000)
 #define CLOUD_CLOCK_CHECK_MAX_ROUND_TRIP (10 * 1000) // Half of it is the error, to stay within the ClockTrust tolerance
 #define CLOUD_CLOCK_CHECK_TOKEN_PREFIX "clock-"
 
@@ -179,10 +189,6 @@
 #define MQTT_INITIAL_RETRY_INTERVAL (15 * 1000) // Base delay for exponential backoff in milliseconds
 #define MQTT_MAX_RETRY_INTERVAL (10 * 60 * 1000) // Maximum delay for exponential backoff in milliseconds. Short enough that the offline energy replay starts soon after the link returns
 #define MQTT_RETRY_MULTIPLIER 2 // Multiplier for exponential backoff
-// Restart only after this long without a successful connect while the network link is up.
-// The restart recovers a wedged TLS/lwIP stack; it does nothing for a WAN outage, and without
-// an RTC it can cost the valid clock the offline energy buffer depends on - hence a full day.
-#define MQTT_MAX_DISCONNECTED_BEFORE_RESTART_MS (24ULL * 60 * 60 * 1000)
 #define MQTT_PREFERENCES_IS_CLOUD_SERVICES_ENABLED_KEY "en_cloud"
 #define MQTT_PREFERENCES_SEND_POWER_DATA_KEY "send_power"
 #define MQTT_PREFERENCES_SEND_GRID_DATA_KEY "send_grid"
@@ -231,7 +237,6 @@ struct PublishMqtt
   bool systemDynamic;
   bool statistics;
   bool crash;
-  bool requestOta;
 
   PublishMqtt() :
     meter(false), // Need to fill queue first
@@ -239,8 +244,7 @@ struct PublishMqtt
     energy(false), // Scheduled on first aligned boundary after connect
     systemDynamic(true),
     statistics(true),
-    crash(false), // May not be present
-    requestOta(true) {} // Always require on connection
+    crash(false) {} // May not be present
 };
 
 // Wire format for Mqtt::pushAlarm() - a fixed-size POD so it can pass through a
@@ -260,6 +264,13 @@ namespace Mqtt
 {
     void begin();
     void stop();
+
+    // Decides if this is an update boot, see OTA_MAX_STARTS. Call before the services start
+    void checkUpdateBoot();
+    bool isUpdateBoot();
+
+    // Called by the maintenance task: whatever stops the cloud side, updates included, is found from outside of it
+    void supervise();
 
     // Drops the MQTT session on the next task loop so it reconnects over the
     // current default interface. Called on interface failover: the established

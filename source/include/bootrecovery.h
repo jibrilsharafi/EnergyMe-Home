@@ -11,7 +11,7 @@
 
 // Boot-loop ladder (openspec capability: boot-loop-recovery). Runs first thing in
 // setup(), before LittleFS, the NVS restore or the logger, and needs nothing but
-// NVS and Serial. Every boot that ends before COUNTERS_RESET_TIMEOUT without a
+// NVS and Serial. Every boot that ends before markStable() without a
 // deliberate restart counts as unstable; three in a row escalate one stage:
 // rollback or factory reset, then Recovery (meter passive, no Modbus TCP), then
 // Minimal (also no cloud). The stage sticks to the running firmware and survives
@@ -38,14 +38,15 @@ namespace BootRecovery
     bool meterPassive();
     bool cloudDisabled();
     bool isDegraded();
+    bool escalatesAtNextCrash(); // Until markStable()
 
     // Call right before any deliberate restart, so the next boot does not count
     // it as unstable. Survives software resets only (RTC memory).
     void markDeliberateRestart();
 
-    // The boot reached COUNTERS_RESET_TIMEOUT: clear the unstable-boot count, and
-    // drop Wiped back to Normal.
-    void markStable();
+    // The boot got to its end and reached COUNTERS_RESET_TIMEOUT: clear the unstable-boot count, and
+    // drop Wiped back to Normal. False if it cannot be saved.
+    bool markStable();
 
     // Blocked while an operator rollback is in flight, so the ladder never bounces
     // back to the image just left; allowed again after a fresh OTA. Stable boots

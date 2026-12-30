@@ -14,17 +14,18 @@
 #include "bootrecovery.h"
 #include "setupcheck.h"
 
+#include <esp_private/system_internal.h>
 #include <esp_random.h>
 #include <esp_wifi.h>
 #include <nvs.h>
 
 #include "taskprofiler.h"
 
-static TaskHandle_t _restartTaskHandle = NULL;
 static TaskHandle_t _maintenanceTaskHandle = NULL;
 static bool _maintenanceTaskShouldRun = false;
 
 static esp_timer_handle_t _failsafeTimer = NULL;
+static volatile bool _restartAccepted = false;
 
 // A restart request refused by the uptime gate is held here and retried from the
 // maintenance loop. Dropping it - which is what returning false alone did - loses the
@@ -50,7 +51,7 @@ static TaskHeartbeat _maintenanceHeartbeat;
 static void _factoryReset(bool keepWifi = false);
 static void _restartTask(void* parameter);
 static void _failsafeRestartCallback(void* parameter);
-static void _startFailsafeTimer(uint32_t timeoutMs);
+static void _armFailsafeRestart(uint32_t timeoutMs);
 static void _maintenanceTask(void* parameter);
 static bool _listLittleFsFilesRecursive(JsonDocument &doc, const char* dirname, const char* basePath, uint8_t levels);
 static bool _ensureDirectoryExists(const char* dirPath);
@@ -276,7 +277,6 @@ void populateSystemDynamicInfo(SystemDynamicInfo& info) {
     info.customServerOtaTimeoutTaskInfo = CustomServer::getOtaTimeoutTaskInfo();
     info.ledTaskInfo = Led::getTaskInfo();
     info.influxDbTaskInfo = InfluxDbClient::getTaskInfo();
-    info.crashMonitorTaskInfo = CrashMonitor::getTaskInfo();
     info.buttonHandlerTaskInfo = ButtonHandler::getTaskInfo();
     info.udpLogTaskInfo = CustomLog::getTaskInfo();
     info.customWifiTaskInfo = CustomWifi::getTaskInfo();
@@ -476,7 +476,6 @@ void systemDynamicInfoToJson(SystemDynamicInfo& info, JsonDocument &doc) {
     addTask("customServerOtaTimeout", info.customServerOtaTimeoutTaskInfo);
     addTask("led", info.ledTaskInfo);
     addTask("influxDb", info.influxDbTaskInfo);
-    addTask("crashMonitor", info.crashMonitorTaskInfo);
     addTask("buttonHandler", info.buttonHandlerTaskInfo);
     addTask("tunnel", info.tunnelTaskInfo);
     addTask("udpLog", info.udpLogTaskInfo);
@@ -548,6 +547,7 @@ static void _maintenanceTask(void* parameter) {
     _maintenanceTaskShouldRun = true;
     while (_maintenanceTaskShouldRun) {
         TASK_HEARTBEAT(_maintenanceHeartbeat);
+        if (!_restartAccepted) _armFailsafeRestart(SYSTEM_MAINTENANCE_FAILSAFE_TIMEOUT);
 
         // Retry a restart the uptime gate refused earlier, now that it may be allowed.
         // Snapshot under the lock, then act outside it - setRestartSystem() logs and can
@@ -567,6 +567,9 @@ static void _maintenanceTask(void* parameter) {
             LOG_INFO("Retrying restart that was delayed by the uptime gate");
             setRestartSystem(reason, factoryReset);
         }
+
+        CrashMonitor::checkStableBoot();
+        if (!globalCommunityMode) Mqtt::supervise();
 
         // Update and print statistics
         printStatistics();
@@ -613,17 +616,17 @@ void startMaintenanceTask() {
     
     LOG_DEBUG("Starting maintenance task with %d bytes stack", TASK_MAINTENANCE_STACK_SIZE);
     
-    BaseType_t result = xTaskCreate(
+    // Static, so that it cannot fail for lack of memory: without this task the failsafe timer restarts the meter
+    static StackType_t stack[TASK_MAINTENANCE_STACK_SIZE];
+    static StaticTask_t taskBuffer;
+    _maintenanceTaskHandle = xTaskCreateStatic(
         _maintenanceTask,
         TASK_MAINTENANCE_NAME,
         TASK_MAINTENANCE_STACK_SIZE,
         NULL,
         TASK_MAINTENANCE_PRIORITY,
-        &_maintenanceTaskHandle);
-    
-    if (result != pdPASS) {
-        LOG_ERROR("Failed to create maintenance task");
-    }
+        stack,
+        &taskBuffer);
 }
 
 void stopTaskGracefully(TaskHandle_t* taskHandle, const char* taskName) {
@@ -697,15 +700,18 @@ TaskInfo getMaintenanceTaskInfo()
 // even if all other tasks are blocked/deadlocked
 static void _failsafeRestartCallback(void* parameter) {
     // Don't log here - we're in timer context and logging might be what's blocked
-    BootRecovery::markDeliberateRestart();
-    ESP.restart();
+    // A restart that nobody asked for counts as a failed boot, so that a firmware that always hangs is rolled back
+    if (_restartAccepted) BootRecovery::markDeliberateRestart();
+    esp_restart_noos(); // As a crash does: ESP.restart() first waits for the WiFi task, which may be the one that is stuck
 }
 
-// Start the failsafe timer that guarantees restart even if something blocks
-static void _startFailsafeTimer(uint32_t timeoutMs) {
-    // Ensure only one timer is running
-    if (_failsafeTimer != NULL) return;
+static void _armFailsafeRestart(uint32_t timeoutMs) {
+    if (_failsafeTimer == NULL) return;
+    uint64_t timeoutUs = timeoutMs * 1000ULL;
+    if (esp_timer_start_once(_failsafeTimer, timeoutUs) != ESP_OK) esp_timer_restart(_failsafeTimer, timeoutUs); // Already armed
+}
 
+void startFailsafeRestart() {
     const esp_timer_create_args_t timerArgs = {
         .callback = _failsafeRestartCallback,
         .arg = NULL,
@@ -713,14 +719,8 @@ static void _startFailsafeTimer(uint32_t timeoutMs) {
         .name = SYSTEM_RESTART_FAILSAFE_TIMER_NAME,
         .skip_unhandled_events = true
     };
-    if (esp_timer_create(&timerArgs, &_failsafeTimer) == ESP_OK) {
-        esp_timer_start_once(_failsafeTimer, timeoutMs * 1000ULL); // Convert ms to us
-        char failsafeHuman[DURATION_FORMAT_BUFFER_SIZE];
-        DurationFormat::humanizeDuration((uint64_t)timeoutMs, failsafeHuman, sizeof(failsafeHuman));
-        LOG_DEBUG("Failsafe restart timer started (%s)", failsafeHuman);
-    } else {
-        LOG_WARNING("Failed to create failsafe timer - restart may hang if blocked");
-    }
+    if (esp_timer_create(&timerArgs, &_failsafeTimer) != ESP_OK) Serial.println("Failed to create the failsafe restart timer");
+    _armFailsafeRestart(SYSTEM_MAINTENANCE_FAILSAFE_TIMEOUT);
 }
 
 // Restart task - handles service shutdown and restart (failsafe timer protects this from blocking)
@@ -759,7 +759,7 @@ static void _restartTask(void* parameter) {
     vTaskDelete(NULL);
 }
 
-bool isRestartInProgress() { return _restartTaskHandle != NULL; }
+bool isRestartInProgress() { return _restartAccepted; }
 
 bool setRestartSystem(const char* reason, bool factoryReset) {
     LOG_INFO("Restart required for reason: %s%s", reason, factoryReset ? ". Factory reset required" : "");
@@ -805,13 +805,17 @@ bool setRestartSystem(const char* reason, bool factoryReset) {
         return false;
     }
 
-    if (_restartTaskHandle != NULL) {
+    taskENTER_CRITICAL(&_pendingRestartMux);
+    bool alreadyAccepted = _restartAccepted;
+    _restartAccepted = true;
+    taskEXIT_CRITICAL(&_pendingRestartMux);
+    if (alreadyAccepted) {
         LOG_INFO("A restart is already scheduled. Keeping the existing one.");
         return false;
     }
 
     // START FAILSAFE TIMER FIRST - guarantees restart even if task creation or execution fails
-    _startFailsafeTimer(factoryReset ? SYSTEM_FACTORY_RESET_FAILSAFE_TIMEOUT : SYSTEM_RESTART_FAILSAFE_TIMEOUT);
+    _armFailsafeRestart(factoryReset ? SYSTEM_FACTORY_RESET_FAILSAFE_TIMEOUT : SYSTEM_RESTART_FAILSAFE_TIMEOUT);
 
     // Create task to handle graceful shutdown and restart
     BaseType_t result = xTaskCreate(
@@ -820,11 +824,12 @@ bool setRestartSystem(const char* reason, bool factoryReset) {
         TASK_RESTART_STACK_SIZE,
         (void*)(uintptr_t)factoryReset,
         TASK_RESTART_PRIORITY,
-        &_restartTaskHandle);
+        NULL);
 
     if (result != pdPASS) {
-        // Task creation failed, but failsafe timer is already running
+        // The failsafe timer is already running, unless it could not be created at boot: then restart from here
         LOG_ERROR("Failed to create restart task - failsafe timer will restart system");
+        if (_failsafeTimer == NULL) _failsafeRestartCallback(NULL);
     }
 
     return true;
@@ -893,7 +898,7 @@ FirmwareRollbackResult attemptFirmwareRollback(const char* reason) {
     // LATCHES the request (a ghost restart would fire minutes after we reported
     // failure), and its already-scheduled branch would make us restore the boot
     // partition of an in-flight rollback that was already reported successful.
-    if (_restartTaskHandle != NULL || !CrashMonitor::canRestartNow()) {
+    if (_restartAccepted || !CrashMonitor::canRestartNow()) {
         LOG_WARNING("Rollback: refused, restart already scheduled or blocked");
         return FirmwareRollbackResult::RESTART_BLOCKED;
     }
