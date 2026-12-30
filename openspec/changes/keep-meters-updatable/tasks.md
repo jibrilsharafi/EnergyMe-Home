@@ -69,12 +69,13 @@ Real jobs. The internet is cut by pointing the meter to a gateway that does not 
 - [x] 6.6 Internet cut with 7 KB free, uptime shortened: restart after 10 minutes, update boot, normal boot about a minute later because the cloud answers that there are no jobs
 - [x] 6.7 Internet cut with 14 KB free in total, uptime shortened: as 6.6. The largest DMA block was 4.6 KB, below the limit of 8, so this is the expected result and not a test of enough memory: that is 6.12
 - [x] 6.8 New firmware that loses the internet and crashes after 4 minutes, before it is validated, with another job waiting: update boot, `FAILED` (`unstable_after_update`) as soon as the internet is back, the next job installed in the same boot and `SUCCEEDED`
-- [ ] 6.9 Final firmware, without test code, installed by a real job
-- [ ] 6.10 Bench test on the Home
+- [x] 6.9 Final firmware, without test code, installed by a real job and `SUCCEEDED`
+- [x] 6.10 Bench test on the Home with the final firmware (cloud restart, boot, crashes, mains voltage, cloud logs): passed
 - [x] 6.11 1242 unit tests on the host, builds of the four environments in CI
-- [ ] 6.12 Internet cut with little memory but a largest DMA block above 8 KB, uptime shortened
-- [ ] 6.13 No answer from the cloud for 5 minutes (shortened)
-- [ ] 6.14 Memory leak that grows until nothing is left
+- [x] 6.12 Internet cut for 70 minutes, almost all of them with 24 KB free in total and a largest DMA block of 11 KB, uptime shortened: no restart
+- [x] 6.13 Internet cut and no answer from the cloud, limit shortened from 24 hours to 5 minutes: restart, update boot, normal boot about a minute later because there are no jobs
+- [x] 6.14 Fast memory leak, 60 KB in 2 minutes: the connection holds almost to the end, then a crash for lack of memory while writing to flash. Normal boot, as it should be: the meter was still connected at the last check, and a restart gives the memory back
+- [x] 6.15 Slower memory leak, 60 KB in 4 minutes: the memory check at 1 KB restarts the meter, update boot, normal boot because there are no jobs. The task that restarts the meter could not be created: the failsafe timer did it
 
 ## 7. Final rules on the Home Pro, after 4.8
 
