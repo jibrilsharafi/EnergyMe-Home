@@ -31,6 +31,7 @@ public:
     bool ack = true;
     size_t acceptBytes = SIZE_MAX; // Then the connection dies
     size_t maxWrite = SIZE_MAX;
+    bool stalled = false; // Takes nothing, but the connection stays up
     int dropAfterChecks = 0; // The connection is found closed at the n-th look
     int cleanDisconnects = 0;
     std::vector<Publish> publishes;
@@ -39,7 +40,7 @@ public:
     bool connect(IPAddress, uint16_t) override { return open(); }
     bool connect(const char*, uint16_t) override { return open(); }
     size_t write(const uint8_t* data, size_t size) override {
-        if (!_up) return 0;
+        if (!_up || stalled) return 0;
         size = std::min({size, maxWrite, acceptBytes});
         if (acceptBytes != SIZE_MAX) acceptBytes -= size;
         if (size == 0) {
@@ -313,6 +314,18 @@ void test_qos0_publish_is_a_success_only_if_written(void) {
     TEST_ASSERT_GREATER_THAN(0, written);
 }
 
+void test_qos0_publish_after_a_stall_is_a_success_again(void) {
+    mqtt->connect();
+    broker->stalled = true;
+    TEST_ASSERT_FALSE(publish("one"));
+    broker->stalled = false;
+    pump();
+    TEST_ASSERT_TRUE(publish("two"));
+    TEST_ASSERT_EQUAL(2, broker->publishes.size());
+    mqtt->disconnect();
+    TEST_ASSERT_EQUAL(1, broker->cleanDisconnects);
+}
+
 void test_reliable_publish_is_confirmed_by_its_puback(void) {
     mqtt->connect();
     broker->ack = false;
@@ -553,6 +566,7 @@ int main(int, char**) {
     RUN_TEST(test_payload_survives_short_writes);
     RUN_TEST(test_qos0_publish_cut_by_the_link_is_a_failure);
     RUN_TEST(test_qos0_publish_is_a_success_only_if_written);
+    RUN_TEST(test_qos0_publish_after_a_stall_is_a_success_again);
     RUN_TEST(test_reliable_publish_is_confirmed_by_its_puback);
     RUN_TEST(test_unconfirmed_publish_is_resent_whole_after_reconnect);
     RUN_TEST(test_publish_cut_at_any_byte_is_resent_whole);

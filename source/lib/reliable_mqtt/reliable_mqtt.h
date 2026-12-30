@@ -89,7 +89,7 @@ private:
         bool connect(const char* host, uint16_t port) override { return linkUp = _inner.connect(host, port); }
         size_t write(const uint8_t* buffer, size_t size) override {
             size_t written = _inner.write(buffer, size);
-            if (written == 0 && size > 0) writeFailed = true;
+            writeFailed = written == 0 && size > 0; // Plain TCP can recover from a stall in the same session
             bytesWritten += written;
             return written;
         }
