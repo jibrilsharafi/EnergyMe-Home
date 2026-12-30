@@ -34,6 +34,7 @@ public:
     bool stalled = false; // Takes nothing, but the connection stays up
     int dropAfterChecks = 0; // The connection is found closed at the n-th look
     int cleanDisconnects = 0;
+    std::string connectPayload; // Client ID, username and password, each after its two length bytes
     std::vector<Publish> publishes;
     std::deque<uint8_t> toClient;
 
@@ -112,6 +113,7 @@ private:
     }
     void handle(const std::vector<uint8_t>& packet, size_t pos) {
         uint8_t type = packet[0] >> 4;
+        if (type == 1) connectPayload.assign(packet.begin() + pos + 10, packet.end());
         if (type == 1 && connackCode >= 0) reply({0x20, 0x02, 0x00, (uint8_t)connackCode});
         if (type == 8) reply({0x90, 0x03, packet[pos], packet[pos + 1], 0x01});
         if (type == 12) reply({0xD0, 0x00});
@@ -215,6 +217,16 @@ void test_connect_reports_each_failure(void) {
     TEST_ASSERT_TRUE(mqtt->connect());
     TEST_ASSERT_EQUAL(ReliableMqtt::CONNECTED, mqtt->state());
     TEST_ASSERT_TRUE(mqtt->online());
+}
+
+void test_credentials_are_sent_only_when_given(void) {
+    mqtt->begin("host", 1883, "id", 15, "me", "pw");
+    TEST_ASSERT_TRUE(mqtt->connect());
+    TEST_ASSERT_TRUE(broker->connectPayload == std::string("\0\2id\0\2me\0\2pw", 12));
+
+    mqtt->begin("host", 1883, "id", 15);
+    TEST_ASSERT_TRUE(mqtt->connect());
+    TEST_ASSERT_TRUE(broker->connectPayload == std::string("\0\2id", 4));
 }
 
 void test_lost_session_is_noticed_and_replaced(void) {
@@ -559,6 +571,7 @@ void test_full_inbox_leaves_the_rest_in_the_socket(void) {
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_connect_reports_each_failure);
+    RUN_TEST(test_credentials_are_sent_only_when_given);
     RUN_TEST(test_lost_session_is_noticed_and_replaced);
     RUN_TEST(test_disconnect_tells_the_broker_even_with_a_publish_unconfirmed);
     RUN_TEST(test_reset_leaves_nothing_for_the_next_session);

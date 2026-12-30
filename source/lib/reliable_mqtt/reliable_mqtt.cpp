@@ -31,8 +31,10 @@ ReliableMqtt::ReliableMqtt(espMqttClientInternals::Transport& transport) : _gate
                              size_t length, size_t index, size_t total) { _onMessage(topic, data, length, index, total); });
 }
 
-void ReliableMqtt::begin(const char* host, uint16_t port, const char* clientId, uint16_t keepAliveSeconds) {
-    _client.setServer(host, port).setClientId(clientId).setKeepAlive(keepAliveSeconds);
+void ReliableMqtt::begin(const char* host, uint16_t port, const char* clientId, uint16_t keepAliveSeconds,
+                         const char* username, const char* password) {
+    Lock lock(_mutex);
+    _client.setServer(host, port).setClientId(clientId).setKeepAlive(keepAliveSeconds).setCredentials(username, password);
 }
 
 // Session

@@ -13,22 +13,14 @@ namespace CustomMqtt
     // ==========================================================
     
     // MQTT client objects
-    // Lets the idle task run while PubSubClient::connect() spins on available()
-    class YieldingWiFiClient : public WiFiClient {
-    public:
-        int available() override {
-            int count = WiFiClient::available();
-            if (count <= 0) delay(1);
-            return count;
-        }
-    };
-    static YieldingWiFiClient _net;
-    static PubSubClient _mqttClient(_net);
-    
+    static espMqttClientInternals::ClientSync _net;
+    static ReliableMqtt* _mqttClient = nullptr; // In PSRAM: it embeds the 1.4 KB read buffer
+
     // State variables
     static bool _isSetupDone = false;
     static uint32_t _currentMqttConnectionAttempt = 0;
     static uint64_t _nextMqttConnectionAttemptMillis = 0;
+    static uint64_t _lastPublishMillis = 0;
 
     // Set from other tasks on interface failover; consumed by the task loop.
     static volatile bool _reconnectRequested = false;
@@ -38,7 +30,7 @@ namespace CustomMqtt
     }
 
     // Connection state fact for the issue registry, updated once per task loop
-    // (the registry tick must not call _mqttClient.connected() cross-task)
+    // (the registry tick must not call _mqttClient->online(): it would wait for a whole connect in progress)
     static volatile bool _lastConnectedState = false;
 
     // Custom MQTT configuration
@@ -49,8 +41,7 @@ namespace CustomMqtt
     static uint64_t _statusTimestampUnix;
 
     // Task variables
-    static TaskHandle_t _customMqttTaskHandle = nullptr;
-    static bool _taskShouldRun = false;
+    static SelfEndingTask _task; // Holds the MQTT client while blocked in a connect or in a write
 
     // Thread safety
     static SemaphoreHandle_t _configMutex = nullptr;
@@ -65,15 +56,15 @@ namespace CustomMqtt
     // MQTT operations
     static bool _connectMqtt(const CustomMqttConfiguration &config);
     static void _publishMeter(const char* topic);
-    static bool _publishMeterStreaming(JsonDocument &jsonDocument, const char* topic);
+    static bool _publishJson(JsonDocument &jsonDocument, const char* topic);
     
     // JSON validation
     static bool _validateJsonConfiguration(JsonDocument &jsonDocument, bool partial = false);
     
     // Task management
     static void _customMqttTask(void* parameter);
+    static void _customMqttTaskPass();
     static bool _startTask();
-    static void _stopTask();
 
     // Utils
     const char* _getMqttStateReason(int32_t state);
@@ -87,9 +78,17 @@ namespace CustomMqtt
         
         if (!createMutexIfNeeded(&_configMutex)) return;
         
+        if (_mqttClient == nullptr) {
+            void* memory = ps_malloc(sizeof(ReliableMqtt));
+            if (memory == nullptr) {
+                LOG_ERROR("Failed to allocate the Custom MQTT client in PSRAM");
+                return;
+            }
+            _mqttClient = new (memory) ReliableMqtt(_net);
+        }
+
         _isSetupDone = true; // Must set before since we have checks on the setup later        
         
-        _mqttClient.setBufferSize(STREAM_UTILS_MQTT_PACKET_SIZE); // Called only here since it won't be modified never later
         _setConfigurationFromPreferences(); // Task will be started from setConfiguration called here
 
         LOG_DEBUG("Custom MQTT client setup complete");
@@ -98,7 +97,7 @@ namespace CustomMqtt
     void stop()
     {
         LOG_DEBUG("Stopping Custom MQTT client...");
-        _stopTask();
+        stopTaskGracefully(&_task.handle, "Custom MQTT task");
         
         deleteMutex(&_configMutex);
         
@@ -130,7 +129,7 @@ namespace CustomMqtt
             return false;
         }
 
-        _stopTask();
+        _task.stop("Custom MQTT task");
 
         if (!acquireMutex(&_configMutex)) {
             LOG_ERROR("Failed to acquire configuration mutex for setConfiguration");
@@ -141,10 +140,6 @@ namespace CustomMqtt
 
         snprintf(_status, sizeof(_status), "Configuration updated");
         _statusTimestampUnix = CustomTime::getUnixTime();
-
-        // Reset counter to start fresh
-        _nextMqttConnectionAttemptMillis = 0; // Immediately attempt to connect
-        _currentMqttConnectionAttempt = 0;
 
         _saveConfigurationToPreferences(config);
 
@@ -274,7 +269,7 @@ namespace CustomMqtt
 
     static bool _startTask()
     {
-        if (_customMqttTaskHandle != nullptr) {
+        if (!_task.canStart()) {
             LOG_DEBUG("Custom MQTT task is already running");
             return true;
         }
@@ -287,11 +282,11 @@ namespace CustomMqtt
             CUSTOM_MQTT_TASK_STACK_SIZE,
             nullptr,
             CUSTOM_MQTT_TASK_PRIORITY,
-            &_customMqttTaskHandle);
+            &_task.handle);
 
         if (result != pdPASS) {
             LOG_ERROR("Failed to create Custom MQTT task");
-            _customMqttTaskHandle = nullptr;
+            _task.handle = nullptr;
             return false;
         }
 
@@ -299,70 +294,56 @@ namespace CustomMqtt
         return true;
     }
 
-    static void _stopTask() { 
-        stopTaskGracefully(&_customMqttTaskHandle, "Custom MQTT task"); 
-    }
-
     static void _customMqttTask(void* parameter)
     {
         LOG_DEBUG("Custom MQTT task started");
-        
-        _taskShouldRun = true;
-        uint64_t lastPublishTime = 0;
+
+        do {
+            _nextMqttConnectionAttemptMillis = 0;
+            _currentMqttConnectionAttempt = 0;
+            _lastPublishMillis = 0;
+            while (!_task.stopRequested) _customMqttTaskPass();
+            _mqttClient->reset();
+            _lastConnectedState = false;
+            LOG_DEBUG("Custom MQTT task stopping");
+        } while (!_task.isOver());
+        vTaskDelete(nullptr);
+    }
+
+    static void _customMqttTaskPass()
+    {
+        TASK_HEARTBEAT(_heartbeat);
+
         CustomMqttConfiguration config;
-
-        while (_taskShouldRun) {
-            TASK_HEARTBEAT(_heartbeat);
-            getConfiguration(config);
-            bool connectedNow = false;
-            if (_reconnectRequested) {
-                _reconnectRequested = false;
-                if (_mqttClient.connected()) {
-                    LOG_INFO("Interface change - dropping custom MQTT session to reconnect on the new route");
-                    _mqttClient.disconnect();
-                }
-            }
-            if (config.enabled) { // We have the custom MQTT enabled (atomic operation, no race condition)
-                if (CustomNet::isFullyConnected()) { // We are connected (no need to check if time is synched)
-                    if (_mqttClient.connected()) { // We are connected to MQTT
-                        connectedNow = true;
-                        if (_currentMqttConnectionAttempt > 0) { // If we were having problems, reset the attempt counter since we are now connected
-                            LOG_DEBUG("Custom MQTT reconnected successfully after %d attempts.", _currentMqttConnectionAttempt);
-                            _currentMqttConnectionAttempt = 0;
-                        }
-
-                        _mqttClient.loop(); // Required by the MQTT library to process incoming messages and maintain connection
-
-                        uint64_t currentTime = millis64();
-                        // Check if enough time has passed since last publish
-                        if ((currentTime - lastPublishTime) >= (config.frequencySeconds * 1000)) { // (atomic operation, no race condition)
-                            _publishMeter(config.topic);
-                            lastPublishTime = currentTime;
-                        }
-                    } else { // We are not connected to MQTT
-                        if (millis64() >= _nextMqttConnectionAttemptMillis) { // Enough time has passed since last attempt (in case of failures) to retry connection
-                            LOG_DEBUG("Custom MQTT client not connected. Attempting to connect...");
-                            connectedNow = _connectMqtt(config);
-                        }
-                    }
-                } else { // We are not connected to WiFi
-                    LOG_DEBUG("Device is not connected to WiFi. Waiting for automatic connection...");
-                }
-            }
-            _lastConnectedState = connectedNow;
-
-            // Wait for stop notification with timeout (blocking) - zero CPU usage while waiting
-            if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(CUSTOM_MQTT_TASK_CHECK_INTERVAL)) > 0) {
-                _taskShouldRun = false;
-                break;
+        getConfiguration(config);
+        if (_reconnectRequested) {
+            _reconnectRequested = false;
+            if (_mqttClient->online()) {
+                LOG_INFO("Interface change - dropping custom MQTT session to reconnect on the new route");
+                _mqttClient->disconnect();
             }
         }
-        
-        _mqttClient.disconnect();
-        _lastConnectedState = false;
-        LOG_DEBUG("Custom MQTT task stopping");
-        _customMqttTaskHandle = nullptr;
-        vTaskDelete(nullptr);
+
+        bool connectedNow = false;
+        if (config.enabled && CustomNet::isFullyConnected()) { // No need to check if time is synched
+            if (_mqttClient->online()) {
+                connectedNow = _mqttClient->pump();
+                _mqttClient->discardInbound(); // Nothing is subscribed
+
+                if (connectedNow && millis64() - _lastPublishMillis >= config.frequencySeconds * 1000ULL) {
+                    _publishMeter(config.topic);
+                    _lastPublishMillis = millis64();
+                }
+            } else if (millis64() >= _nextMqttConnectionAttemptMillis) {
+                connectedNow = _connectMqtt(config);
+            }
+        }
+        _lastConnectedState = connectedNow;
+
+        // In short steps: SelfEndingTask::stop() only sets the flag, it does not wake the task
+        for (uint32_t waitedMs = 0; waitedMs < CUSTOM_MQTT_TASK_CHECK_INTERVAL && !_task.stopRequested; waitedMs += TASK_STOPPING_CHECK_INTERVAL) {
+            if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(TASK_STOPPING_CHECK_INTERVAL)) > 0) _task.stopRequested = true;
+        }
     }
 
     static void _setConfigurationFromPreferences()
@@ -461,9 +442,6 @@ namespace CustomMqtt
     {
         LOG_DEBUG("Attempt to connect to Custom MQTT (attempt %d)...", _currentMqttConnectionAttempt + 1);
 
-        // Ensure clean connection state
-        if (_mqttClient.connected()) _mqttClient.disconnect();
-
         // If the clientid is empty, use the default one
         char clientId[NAME_BUFFER_SIZE];
         snprintf(clientId, sizeof(clientId), "%s", config.clientid);
@@ -472,19 +450,13 @@ namespace CustomMqtt
             snprintf(clientId, sizeof(clientId), "%s", DEVICE_ID);
         }
         
-        _mqttClient.setServer(config.server, config.port);
+        _mqttClient->begin(config.server, config.port, clientId, MQTT_CUSTOM_KEEPALIVE_SECONDS,
+                           config.useCredentials ? config.username : nullptr,
+                           config.useCredentials ? config.password : nullptr);
+        bool connected = _mqttClient->connect();
+        if (_task.stopRequested) return false; // The configuration changed while connecting: the status is no longer ours to write
 
-        bool res;
-        if (config.useCredentials) {
-            res = _mqttClient.connect(
-                clientId,
-                config.username,
-                config.password);
-        } else {
-            res = _mqttClient.connect(clientId);
-        }
-
-        if (res) {
+        if (connected) {
             LOG_INFO("Connected to Custom MQTT | Server: %s, Port: %u, Client ID: %s, Topic: %s",
                         config.server,
                         config.port,
@@ -498,7 +470,7 @@ namespace CustomMqtt
             return true;
         } else {
             _currentMqttConnectionAttempt++;
-            int32_t currentState = _mqttClient.state();
+            int32_t currentState = _mqttClient->state();
             const char* _reason = _getMqttStateReason(currentState);
 
             // Calculate next attempt time using exponential backoff
@@ -522,7 +494,8 @@ namespace CustomMqtt
 
     static void _publishMeter(const char* topic)
     {
-        JsonDocument jsonDocument;
+        SpiRamAllocator allocator;
+        JsonDocument jsonDocument(&allocator);
         Ade7953::fullMeterValuesToJson(jsonDocument);
 
         // Validate that we have actual data before serializing (since the JSON serialization allows for empty objects)
@@ -531,46 +504,36 @@ namespace CustomMqtt
             return;
         }
 
-        if (_publishMeterStreaming(jsonDocument, topic)) LOG_DEBUG("Meter data published to Custom MQTT via streaming");
-        else LOG_WARNING("Failed to publish meter data to Custom MQTT via streaming");
+        if (jsonDocument.overflowed()) {
+            LOG_WARNING("No memory for the meter data of Custom MQTT");
+            statistics.customMqttMessagesPublishedError++;
+            return;
+        }
+
+        if (_publishJson(jsonDocument, topic)) statistics.customMqttMessagesPublished++;
+        else statistics.customMqttMessagesPublishedError++;
     }
 
-    static bool _publishMeterStreaming(JsonDocument &jsonDocument, const char* topic)
+    static bool _publishJson(JsonDocument &jsonDocument, const char* topic)
     {
         if (strlen(topic) == 0) {
-            LOG_WARNING("Empty topic. Skipping streaming publish");
+            LOG_WARNING("Empty topic. Skipping publish to Custom MQTT");
             return false;
         }
 
-        size_t payloadLength = measureJson(jsonDocument);
-        if (payloadLength == 0) {
-            LOG_WARNING("Empty JSON payload. Skipping streaming publish");
+        size_t length = measureJson(jsonDocument);
+        uint8_t* payload = (uint8_t*)ps_malloc(length + 1);
+        if (payload == nullptr) {
+            LOG_WARNING("No memory to publish %zu bytes to Custom MQTT", length);
             return false;
         }
+        serializeJson(jsonDocument, (char*)payload, length + 1);
+        bool published = _mqttClient->publish(topic, payload, length);
+        free(payload);
 
-        LOG_DEBUG("Starting streaming publish to topic '%s' with payload size %zu bytes", topic, payloadLength);
-
-        if (!_mqttClient.beginPublish(topic, payloadLength, false)) {
-            LOG_WARNING("Failed to begin streaming publish. MQTT client state: %s", _getMqttStateReason(_mqttClient.state()));
-            statistics.customMqttMessagesPublishedError++;
-            return false;
-        }
-
-        BufferingPrint bufferedCustomMqttClient(_mqttClient, STREAM_UTILS_MQTT_PACKET_SIZE);
-        size_t bytesWritten = serializeJson(jsonDocument, bufferedCustomMqttClient);
-        bufferedCustomMqttClient.flush();
-        _mqttClient.endPublish();
-
-        if (bytesWritten != payloadLength) {
-            LOG_WARNING("Streaming publish size mismatch: expected %zu bytes, wrote %zu bytes", payloadLength, bytesWritten);
-            statistics.customMqttMessagesPublishedError++;
-            return false;
-        }
-
-        // success
-        statistics.customMqttMessagesPublished++;
-        LOG_DEBUG("Streaming publish successful: %zu bytes written to topic '%s'", bytesWritten, topic);
-        return true;
+        if (published) LOG_DEBUG("Published %zu bytes to Custom MQTT topic '%s'", length, topic);
+        else LOG_WARNING("Failed to publish %zu bytes to Custom MQTT: %s", length, _getMqttStateReason(_mqttClient->state()));
+        return published;
     }
 
     const char* _getMqttStateReason(int32_t state)
@@ -606,6 +569,6 @@ namespace CustomMqtt
 
     TaskInfo getTaskInfo()
     {
-        return getTaskInfoSafely(_customMqttTaskHandle, CUSTOM_MQTT_TASK_STACK_SIZE, &_heartbeat);
+        return getTaskInfoSafely(_task.handle, CUSTOM_MQTT_TASK_STACK_SIZE, &_heartbeat);
     }
 }

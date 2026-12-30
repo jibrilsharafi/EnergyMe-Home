@@ -9,7 +9,7 @@
 
 #include <MqttClientSetup.h>
 
-// Session with the cloud broker on top of espMqttClient, which keeps a QoS 1 publish until its
+// Session with an MQTT broker on top of espMqttClient, which keeps a QoS 1 publish until its
 // PUBACK and sends it again after a reconnect. What this adds:
 //  - One QoS 1 publish in flight at a time. The library only matches a PUBACK with its oldest
 //    publish, and AWS IoT does not guarantee their order.
@@ -53,8 +53,9 @@ public:
     ReliableMqtt(const ReliableMqtt&) = delete;
     ReliableMqtt& operator=(const ReliableMqtt&) = delete;
 
-    // The strings are not copied
-    void begin(const char* host, uint16_t port, const char* clientId, uint16_t keepAliveSeconds);
+    // The strings are not copied: they must last until connect() returns. Null credentials for none
+    void begin(const char* host, uint16_t port, const char* clientId, uint16_t keepAliveSeconds,
+               const char* username = nullptr, const char* password = nullptr);
     void setLimits(const Limits& limits) { _limits = limits; }
     // Offered every complete message as it arrives; one it takes never reaches the inbox
     void onFastInbound(FastInboundHandler handler) { _onFastInbound = handler; }
