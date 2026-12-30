@@ -206,11 +206,14 @@ namespace BootRecovery
         _deliberateRestart = DELIBERATE_RESTART_MAGIC;
     }
 
-    void markStable() {
+    bool escalatesAtNextCrash() { return _unstableBoots + 1 >= BootRecoveryLogic::UNSTABLE_BOOTS_TO_ESCALATE; }
+
+    bool markStable() {
+        _unstableBoots = 0;
         Preferences prefs;
         if (!prefs.begin(PREFERENCES_NAMESPACE_RECOVERY, false)) {
             LOG_WARNING("Cannot open the recovery namespace to mark the boot stable");
-            return;
+            return false;
         }
         if (prefs.getUChar(BOOT_RECOVERY_UNSTABLE_KEY, 0) != 0) prefs.putUChar(BOOT_RECOVERY_UNSTABLE_KEY, 0);
         if (prefs.getBool(BOOT_RECOVERY_AUTO_ROLLBACK_KEY, false)) prefs.putBool(BOOT_RECOVERY_AUTO_ROLLBACK_KEY, false);
@@ -221,8 +224,8 @@ namespace BootRecovery
             _stage = Stage::Normal;
         }
         prefs.end();
-        _unstableBoots = 0;
         LOG_DEBUG("Boot marked stable for the boot-loop ladder");
+        return true;
     }
 
     void setAutoRollbackBlocked(bool blocked) {

@@ -275,7 +275,6 @@ struct SystemDynamicInfo {
     TaskInfo customServerOtaTimeoutTaskInfo;
     TaskInfo ledTaskInfo;
     TaskInfo influxDbTaskInfo;
-    TaskInfo crashMonitorTaskInfo;
     TaskInfo buttonHandlerTaskInfo;
     TaskInfo udpLogTaskInfo;
     TaskInfo customWifiTaskInfo;

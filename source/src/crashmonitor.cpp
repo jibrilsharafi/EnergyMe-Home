@@ -23,7 +23,6 @@
 namespace CrashMonitor
 {
     // Static state variables
-    static TaskHandle_t _crashResetTaskHandle = NULL;
     static TaskHandle_t _safeModeTaskHandle = NULL;
 
     // gzip container (RFC 1952) around miniz's raw deflate output: a fixed
@@ -42,7 +41,6 @@ namespace CrashMonitor
     };
 
     // Private function declarations
-    static void _crashResetTask(void *parameter);
     static void _safeModeTask(void *parameter);
     static void _logCompleteCrashData();
     static esp_reset_reason_t _getCrashResetReason();
@@ -211,7 +209,7 @@ namespace CrashMonitor
                     timeSinceLastBootHuman, _quickRestartCount);
                 _quickRestartCount = 0;
                 // Note: We intentionally keep _consecutiveCrashCount and _consecutiveResetCount
-                // Those are reset by the separate _crashResetTask after COUNTERS_RESET_TIMEOUT
+                // Those are reset by checkStableBoot()
             }
             
             // Exit safe mode if we had a stable restart (user fixed the issue)
@@ -261,14 +259,14 @@ namespace CrashMonitor
             LOG_INFO("Safe mode monitoring started - restarts blocked for %lu min, auto-clears after %lu min stable",
                         SAFE_MODE_MIN_UPTIME / (60 * 1000), SAFE_MODE_DISABLE_TIMEOUT / (60 * 1000));
             // Create safe mode monitoring task
-            LOG_DEBUG("Starting safe mode task with %d bytes stack", CRASH_RESET_TASK_STACK_SIZE);
+            LOG_DEBUG("Starting safe mode task with %d bytes stack", SAFE_MODE_TASK_STACK_SIZE);
             
             BaseType_t result = xTaskCreate(
                 _safeModeTask,
-                "safe_mode_task",
-                CRASH_RESET_TASK_STACK_SIZE,
+                SAFE_MODE_TASK_NAME,
+                SAFE_MODE_TASK_STACK_SIZE,
                 NULL,
-                CRASH_RESET_TASK_PRIORITY,
+                SAFE_MODE_TASK_PRIORITY,
                 &_safeModeTaskHandle);
                 
             if (result != pdPASS) {
@@ -295,47 +293,22 @@ namespace CrashMonitor
 
         if (!globalCommunityMode && hasArchivedCrash()) Mqtt::requestCrashPublish();
 
-        // Create task to handle the crash reset
-        LOG_DEBUG("Starting crash reset task with %d bytes stack", CRASH_RESET_TASK_STACK_SIZE);
-
-        BaseType_t result = xTaskCreate(
-            _crashResetTask, 
-            CRASH_RESET_TASK_NAME, 
-            CRASH_RESET_TASK_STACK_SIZE, 
-            NULL, 
-            CRASH_RESET_TASK_PRIORITY, 
-            &_crashResetTaskHandle);
-
-        if (result != pdPASS) {
-            LOG_ERROR("Failed to create crash reset task");
-            _crashResetTaskHandle = NULL;
-        }
-
         LOG_DEBUG("Crash monitor setup done");
     }
 
-    // Task that resets consecutive crash/reset counters after stable operation
-    static void _crashResetTask(void *parameter)
+    void checkStableBoot()
     {
-        LOG_DEBUG("Starting crash/reset counter task (will reset after %lu seconds of stable operation)", COUNTERS_RESET_TIMEOUT / 1000);
+        static bool stable = false;
+        if (stable || millis64() < COUNTERS_RESET_TIMEOUT) return;
+        stable = BootRecovery::markStable(); // If it cannot be saved, again at the next check
 
-        delay(COUNTERS_RESET_TIMEOUT);
-
-        BootRecovery::markStable();
-        
-        // After stable operation, reset the consecutive counters
-        bool hadCounters = _consecutiveCrashCount > 0 || _consecutiveResetCount > 0;
-        if (hadCounters) {
-            LOG_DEBUG("Stable operation achieved (%lu seconds), resetting consecutive crash/reset counters", COUNTERS_RESET_TIMEOUT / 1000);
-            LOG_DEBUG("Was: crashes=%d, resets=%d", _consecutiveCrashCount, _consecutiveResetCount);
+        if (_consecutiveCrashCount > 0 || _consecutiveResetCount > 0) {
+            LOG_DEBUG("Stable operation achieved (%lu seconds), resetting consecutive counters (crashes %lu, resets %lu)",
+                      COUNTERS_RESET_TIMEOUT / 1000, _consecutiveCrashCount, _consecutiveResetCount);
         }
-
         _consecutiveCrashCount = 0;
         _consecutiveResetCount = 0;
         // Note: Don't reset _quickRestartCount here - it's managed separately based on restart timing
-
-        _crashResetTaskHandle = nullptr;
-        vTaskDelete(NULL);
     }
 
     // Safe mode monitoring task - ensures minimum uptime and auto-recovery
@@ -1163,11 +1136,6 @@ namespace CrashMonitor
         }
 
         if (_archiveTaskResult) _archiveAttemptCount = 0;
-    }
-
-    TaskInfo getTaskInfo()
-    {
-        return getTaskInfoSafely(_crashResetTaskHandle, CRASH_RESET_TASK_STACK_SIZE);
     }
 }
 

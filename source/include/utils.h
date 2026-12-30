@@ -67,6 +67,7 @@
 // ESP.restart() truncated the erase. The format is the long pole, so the
 // factory-reset path gets its own, far looser ceiling.
 #define SYSTEM_FACTORY_RESET_FAILSAFE_TIMEOUT (120 * 1000)
+#define SYSTEM_MAINTENANCE_FAILSAFE_TIMEOUT (15 * 60 * 1000) // Longer than the slowest boot, with a filesystem format and no network
 #define MINIMUM_FIRMWARE_SIZE (100 * 1024) // Minimum firmware size in bytes (100KB) - prevents empty/invalid uploads
 
 // First boot
@@ -219,6 +220,10 @@ TaskInfo getMaintenanceTaskInfo();
 
 // System restart and maintenance
 bool setRestartSystem(const char* reason, bool factoryReset = false);
+// The last safety: restarts the meter if the maintenance task, which watches over everything else, does not run its
+// checks, or if an accepted restart does not complete. The timer is created at the start of the boot and fires from the
+// esp_timer task of the system, so it needs no free memory.
+void startFailsafeRestart();
 bool isRestartInProgress(); // True from the moment a restart is accepted
 
 // Firmware rollback: boot the passive OTA partition without a download (#237).

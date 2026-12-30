@@ -120,6 +120,7 @@ void setup()
   // measured against a still-quiet system. Failure here is non-fatal (CPU% will
   // report 0; heartbeats and stack info still work).
   TaskProfiler::begin();
+  startFailsafeRestart();
 
   // Need to call this once and at begin to ensure PSRAM is used for all mbedtls (both for OTA and MQTT connection. and maybe InfluxDB)
   mbedtls_platform_set_calloc_free(ota_calloc_psram, ota_free_psram);
@@ -199,6 +200,7 @@ void setup()
   CrashMonitor::begin();
   LOG_DEBUG("Crash monitor setup done");
   logHeapLedger("crash monitor");
+  Mqtt::checkUpdateBoot();
   LOG_DEBUG("GPIO ISR service: %s | ipc0/ipc1 stack min free: %lu/%lu bytes",
             esp_err_to_name(gpioIsrErr),
             (unsigned long)taskStackMinFree("ipc0"),
@@ -308,24 +310,27 @@ void setup()
   LOG_DEBUG("Issue registry setup done");
   logHeapLedger("issue registry");
 
-  // Before the web server: CustomServer::begin() starts the health-check task, which calls
-  // ModbusTcp::syncWithNetwork(), so the worker must be registered and the lifecycle mutex
-  // created while setup() is still the only caller.
-  ModbusTcp::init();
-
-  LOG_DEBUG("Setting up server...");
   if (!globalCommunityMode) Secrets::begin(); // before the REST server can accept a secret
-  CustomServer::begin();
-  LOG_DEBUG("Server setup done");
-  logHeapLedger("web server");
 
-  // Only once there is a station link. Modbus TCP is unauthenticated and binds every
-  // interface, so starting it on an AP-only boot would serve meter data to anyone in radio
-  // range of the provisioning SoftAP. The health-check task starts it when STA comes up.
-  LOG_DEBUG("Setting up Modbus TCP...");
-  ModbusTcp::syncWithNetwork(CustomNet::isFullyConnected(), CustomWifi::isApServing());
-  LOG_DEBUG("Modbus TCP setup done");
-  logHeapLedger("modbus tcp");
+  if (!Mqtt::isUpdateBoot()) {
+    // Before the web server: CustomServer::begin() starts the health-check task, which calls
+    // ModbusTcp::syncWithNetwork(), so the worker must be registered and the lifecycle mutex
+    // created while setup() is still the only caller.
+    ModbusTcp::init();
+
+    LOG_DEBUG("Setting up server...");
+    CustomServer::begin();
+    LOG_DEBUG("Server setup done");
+    logHeapLedger("web server");
+
+    // Only once there is a station link. Modbus TCP is unauthenticated and binds every
+    // interface, so starting it on an AP-only boot would serve meter data to anyone in radio
+    // range of the provisioning SoftAP. The health-check task starts it when STA comes up.
+    LOG_DEBUG("Setting up Modbus TCP...");
+    ModbusTcp::syncWithNetwork(CustomNet::isFullyConnected(), CustomWifi::isApServing());
+    LOG_DEBUG("Modbus TCP setup done");
+    logHeapLedger("modbus tcp");
+  }
 
   if (!globalCommunityMode) {
     LOG_DEBUG("Setting up LAN gateway...");
@@ -344,15 +349,17 @@ void setup()
     LOG_DEBUG("MQTT client setup done");
   }
 
-  LOG_DEBUG("Setting up Custom MQTT client...");
-  CustomMqtt::begin();
-  LOG_DEBUG("Custom MQTT client setup done");
-  logHeapLedger("cloud mqtt + custom mqtt");
+  if (!Mqtt::isUpdateBoot()) {
+    LOG_DEBUG("Setting up Custom MQTT client...");
+    CustomMqtt::begin();
+    LOG_DEBUG("Custom MQTT client setup done");
+    logHeapLedger("cloud mqtt + custom mqtt");
 
-  LOG_DEBUG("Setting up InfluxDB client...");
-  InfluxDbClient::begin();
-  LOG_DEBUG("InfluxDB client setup done");
-  logHeapLedger("influxdb");
+    LOG_DEBUG("Setting up InfluxDB client...");
+    InfluxDbClient::begin();
+    LOG_DEBUG("InfluxDB client setup done");
+    logHeapLedger("influxdb");
+  }
 
   LOG_DEBUG("Starting maintenance task...");
   startMaintenanceTask();

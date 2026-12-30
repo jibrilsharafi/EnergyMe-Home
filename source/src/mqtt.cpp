@@ -69,11 +69,7 @@ namespace Mqtt
     // Connection attempt tracking
     static uint32_t _mqttConnectionAttempt = 0;
     static uint64_t _nextMqttConnectionAttemptMillis = 0;
-    // Cloud-outage restart: only time with the network link up and MQTT down counts,
-    // so neither a long-lived session dropping nor a long link-down period trips it
-    static uint64_t _cloudOutageLinkUpMillis = 0;
-    static uint64_t _lastOutageTickMillis = 0;
-    static bool _cloudOutageRestartRequested = false;
+    static volatile bool _cloudAnswered = false; // An answer with the jobs arrived since the last supervise()
 
     // Set from other tasks on interface failover; consumed by _handleConnectedState.
     static volatile bool _reconnectRequested = false;
@@ -111,7 +107,7 @@ namespace Mqtt
     static uint64_t _nextGridPublishUnixSecond = 0;
     // Next energy publish deadline (unix seconds, wall-clock aligned); 0 = not yet scheduled
     static uint64_t _nextEnergyPublishUnixSecond = 0;
-    static uint64_t _nextCloudClockCheckMillis = 0; // 0: due now
+    static uint64_t _nextJobsRequestMillis = 0; // 0: due now
     // Boundary of the last energy snapshot handed to the MQTT client, and so of the one in flight
     static uint64_t _lastLiveEnergyBoundaryUnixSecond = 0;
 
@@ -164,10 +160,19 @@ namespace Mqtt
 
     // AWS IoT Jobs OTA task (global to ensure they work and do not get dereferenced)
     static char *_otaCurrentUrl = nullptr;  // URL_BUFFER_SIZE - allocated in PSRAM
-    static char _otaCurrentJobId[NAME_BUFFER_SIZE];
+    static char _otaCurrentJobId[OTA_JOB_ID_BUFFER_SIZE];
     static TaskHandle_t _otaTaskHandle = nullptr;
     static TaskHandle_t _otaValidationTaskHandle = nullptr;
     static bool _otaRebootPending = false;
+    static bool _otaValidationPending = false; // _otaCurrentJobId waits for its final status, even without its task
+    static bool _updateBoot = false;
+    struct OtaStarts {
+        uint8_t count = 0; // 0 without a job under way
+        char jobId[OTA_JOB_ID_BUFFER_SIZE] = "";
+    };
+    static OtaStarts _otaStarts; // Kept across reboots
+    static bool _otaStartsSaved = false; // Without a saved count there would be no end to the restarts
+    static volatile uint32_t _otaDeadlineSec = 0; // Uptime. 0 with no update under way
 
     // One download attempt: the counters the HTTP event handler fills in as it
     // goes, and the outcome stamped on once the call returns. Shared rather than
@@ -177,6 +182,7 @@ namespace Mqtt
         int httpStatus;
         size_t bytesReceived;
         size_t contentLength;
+        uint64_t lastDataMs;
         size_t lastProgressBytes; // log throttling only, not reported
         uint32_t freeHeap;
         uint32_t minFreeHeap;
@@ -201,14 +207,14 @@ namespace Mqtt
 
     // Reason published for a "FAILED" OTA status; reset to the generic default at
     // the start of every _performOtaUpdate() call, overwritten at specific
-    // failure points (e.g. "signature_invalid") so _otaTask can publish a reason
+    // failure points (e.g. "signature_invalid") so _endFailedOtaStart() can publish a reason
     // distinct from a plain download failure.
     static char _otaFailureReason[NAME_BUFFER_SIZE] = "";
 
     // False once an attempt fails AFTER the download completed (signature or
     // activation): those failures are deterministic for the same artifact, so
-    // retrying re-downloads ~4 MB to fail identically. The retry schedule in
-    // _otaTask breaks on it, same as the 4xx case.
+    // retrying re-downloads ~4 MB to fail identically. The same goes for a new URL
+    // that the server refuses. The job is then reported as failed without a new start.
     static bool _otaFailureRetryable = true;
 
     // Set by _verifyOtaSignature() alongside _otaFailureReason: true only for
@@ -298,7 +304,6 @@ namespace Mqtt
     
     // AWS IoT Jobs OTA functions
     static bool _validateAwsIotJobMessage(const char* message, const char* topic);
-    static bool _handleCloudClockResponse(JsonDocument &doc);
     static void _handleJobListResponse(JsonDocument &doc);
     static void _handleSingleJobExecution(JsonDocument &doc);
     static void _publishOtaJobDetail(const char* jobId);
@@ -313,6 +318,15 @@ namespace Mqtt
     static void _checkPendingOtaValidation();
     static bool _publishOtaStatus(const char* jobId, const char* status, const char* reason,
                                   bool withDiagnostics = false, uint8_t attemptsMade = 0);
+    static bool _countOtaStart(const char* jobId);
+    static void _startOta();
+    static void _endFailedOtaStart(uint8_t attemptsMade);
+    static void _extendOtaDeadline(uint32_t timeoutMs = OTA_NO_PROGRESS_TIMEOUT);
+    static void _saveOtaStarts();
+    static void _clearOtaStarts();
+    static bool _isJobUnderWay(const char* jobId);
+    static void _scheduleJobsRequest(uint32_t interval);
+    static bool _isOtaBusy() { return _otaTaskHandle != nullptr || _otaRebootPending; }
 
     // Publishing functions
     static void _publishMeter();
@@ -323,7 +337,7 @@ namespace Mqtt
     static void _publishCrash();
     static void _publishLog(const LogEntry& entry);
     static void _publishAlarm(const AlarmEntry& entry);
-    static void _publishOtaJobsRequest();
+    static void _publishJobsRequest();
 
     static void _processAlarmQueue();
     static void _checkPublishMqtt();
@@ -334,7 +348,6 @@ namespace Mqtt
     static void _checkOfflineEnergyCapture(bool connected);
     static void _checkOfflineEnergyReplay();
     static void _flushHeldCapture();
-    static void _checkCloudOutageRestart(bool linkUp, bool connected);
     static void _checkIfPublishSystemDynamicNeeded();
     static void _checkIfPublishStatisticsNeeded();
     static void _checkIfPublishCrashNeeded();
@@ -365,8 +378,6 @@ namespace Mqtt
 
     // Queue processing and streaming
     static void _processLogQueue(uint32_t budgetMs);
-    static bool _publishOtaJobsRequestJson();
-    static void _publishCloudClockCheck();
     
     // Certificate management
     static void _clearCertificatesRuntime();
@@ -494,8 +505,7 @@ namespace Mqtt
             _awsIotCorePrivateKey = nullptr;
         }
         
-        // Wake a running OTA task out of its backoff so it gives up rather than
-        // sitting out a wait that can reach OTA_DOWNLOAD_RETRY_MAX_INTERVAL.
+        // Wake a running OTA task out of its backoff, which lasts minutes.
         if (_otaTaskHandle != nullptr) xTaskNotifyGive(_otaTaskHandle);
 
         // Free OTA URL buffer, unless the OTA task is still alive: it re-reads
@@ -1172,17 +1182,42 @@ namespace Mqtt
             &_task.handle);
 
         if (result != pdPASS) {
-            LOG_ERROR("Failed to create MQTT task");
+            LOG_ERROR("Failed to create MQTT task (free %lu, maxAlloc %lu)", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
             _task.handle = nullptr;
         }
+    }
+
+    void supervise() {
+        static uint64_t lastCheckMs = 0;
+        static uint64_t silenceMs = 0;
+        uint64_t elapsedMs = millis64() - lastCheckMs;
+        lastCheckMs += elapsedMs;
+        if (isRestartInProgress()) return;
+
+        uint32_t otaDeadlineSec = _otaDeadlineSec; // Read once: the OTA task can clear it
+        if (otaDeadlineSec != 0 && millis64() / 1000 >= otaDeadlineSec) setRestartSystem("The firmware update is not going forward");
+        if (_otaValidationPending && _otaValidationTaskHandle == nullptr && !_isOtaBusy()) _checkPendingOtaValidation();
+
+        bool cloudExpected = _cloudServicesEnabled && SetupCheck::isSetupDone();
+        if (cloudExpected && _certificatesLoaded && _task.handle == nullptr && acquireMutex(&_configMutex)) {
+            if (_cloudServicesEnabled) _startTask(); // Not if disabled just now
+            releaseMutex(&_configMutex);
+        }
+
+        if (!cloudExpected || _cloudAnswered) {
+            _cloudAnswered = false;
+            silenceMs = 0;
+            return;
+        }
+        if (CustomNet::isFullyConnected()) silenceMs += elapsedMs; // Link recovery belongs to the network layer
+        if (silenceMs < CLOUD_MAX_SILENCE_BEFORE_RESTART_MS) return;
+        silenceMs = 0;
+        setRestartSystem("No answer from the cloud for 24 hours");
     }
 
     static void _resetTaskState() {
         _nextMqttConnectionAttemptMillis = 0;
         _mqttConnectionAttempt = 0;
-        _cloudOutageLinkUpMillis = 0;
-        _lastOutageTickMillis = millis64();
-        _cloudOutageRestartRequested = false;
         _reliableRetryAtMs = 0;
 
         // A minute held from before a stop (cloud disabled, buffer cleared) must not be written back
@@ -1229,7 +1264,6 @@ namespace Mqtt
         Tunnel::setCloudConnected(connectedNow);
         if (!connectedNow) Collector::setCloudConnected(false); // link or TCP gone between loops; true comes from _handleConnectedState
         _checkOfflineEnergyCapture(connectedNow);
-        _checkCloudOutageRestart(linkUp, connectedNow);
 
         // Wake early on notification (e.g. pushAlarm's requestImmediatePublish)
         // instead of waiting the full interval.
@@ -1784,7 +1818,7 @@ namespace Mqtt
         const char* status = "REJECTED";
         const char* reasonCode = nullptr;
         const char* description = nullptr;
-        if (_otaTaskHandle != nullptr || _otaRebootPending) {
+        if (_isOtaBusy()) {
             reasonCode = "OTA_IN_PROGRESS";
             description = "A firmware update is running";
         } else {
@@ -2048,8 +2082,10 @@ namespace Mqtt
                 _captureOtaHttpStatus(event->client);
                 // Track progress and log periodically
                 _otaAttempt.bytesReceived += event->data_len;
+                _otaAttempt.lastDataMs = millis64();
                 if (_otaAttempt.bytesReceived >= _otaAttempt.lastProgressBytes + MQTT_OTA_SIZE_REPORT_UPDATE || _otaAttempt.bytesReceived == event->data_len) {
                     float progress = _otaAttempt.contentLength > 0 ? (float)_otaAttempt.bytesReceived / (float)_otaAttempt.contentLength * 100.0f : 0.0f;
+                    _extendOtaDeadline();
                     LOG_DEBUG("OTA MQTT progress: %.1f%% (%zu / %zu bytes)", progress, _otaAttempt.bytesReceived, _otaAttempt.contentLength);
                     _otaAttempt.lastProgressBytes = _otaAttempt.bytesReceived;
                 }
@@ -2202,6 +2238,12 @@ namespace Mqtt
         scrubOtaImageHeader(esp_ota_get_next_update_partition(NULL));
     }
 
+    static void _sampleOtaHeap() {
+        _otaAttempt.freeHeap = ESP.getFreeHeap();
+        _otaAttempt.minFreeHeap = ESP.getMinFreeHeap();
+        _otaAttempt.maxAlloc = ESP.getMaxAllocHeap();
+    }
+
     static bool _performOtaUpdate() {
         LOG_DEBUG("Starting OTA update from URL: %.100s...", _otaCurrentUrl); // Truncate long URLs in logs
         LOG_DEBUG("OTA attempt start heap: free %lu, maxAlloc %lu", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
@@ -2241,17 +2283,13 @@ namespace Mqtt
         esp_err_t result = esp_https_ota_begin(&_otaConfig, &otaHandle);
 
         if (result == ESP_OK) {
-            // No MAX_LOOP_ITERATIONS guard: esp_https_ota_perform() naturally terminates
-            // once the HTTP response body (bounded by Content-Length, itself bounded to
-            // fit the OTA partition by esp_https_ota) is fully read - this is the same
-            // internal loop the single-call esp_https_ota() wrapper already ran, just
-            // made explicit. An added iteration cap here would fire long before a real
-            // firmware download completes (esp_http_client's default 512-byte RX buffer
-            // means ~500KB per 1000 iterations, well under this project's ~4.3MB OTA
-            // partitions) - the loop is already bounded by a size variable (Content-Length),
-            // which is this project's own stated exemption from the MAX_LOOP_ITERATIONS rule.
+            // No MAX_LOOP_ITERATIONS guard: the loop ends when the body (bounded by Content-Length, which
+            // esp_https_ota limits to the OTA partition) is fully read, or after OTA_DOWNLOAD_STALL_TIMEOUT
+            // without data. A cap would fire long before: each pass reads at most the 512-byte default RX buffer.
+            _otaAttempt.lastDataMs = millis64();
             do {
                 result = esp_https_ota_perform(otaHandle);
+                if (result == ESP_ERR_HTTPS_OTA_IN_PROGRESS && millis64() - _otaAttempt.lastDataMs > OTA_DOWNLOAD_STALL_TIMEOUT) result = ESP_ERR_TIMEOUT;
             } while (result == ESP_ERR_HTTPS_OTA_IN_PROGRESS);
 
             // Captured while the handle is still valid (abort/finish free it):
@@ -2338,9 +2376,7 @@ namespace Mqtt
         // after the retry loop unwinds: by then the heap has recovered and the
         // figures would describe the wrong moment. getMaxAllocHeap() walks the
         // free-block list, so it is not worth paying for on a successful attempt.
-        _otaAttempt.freeHeap = ESP.getFreeHeap();
-        _otaAttempt.minFreeHeap = ESP.getMinFreeHeap();
-        _otaAttempt.maxAlloc = ESP.getMaxAllocHeap();
+        _sampleOtaHeap();
 
         LOG_ERROR(
             "OTA update failed with error: %s (%d), HTTP %d, after %zu/%zu bytes "
@@ -2364,11 +2400,28 @@ namespace Mqtt
         return true;
     }
 
-    // Single exit for _otaTask, which has five of them. vTaskDelete() does not
-    // return, so a scope guard cannot do this job.
+    // Single exit for _otaTask. vTaskDelete() does not return, so a scope guard
+    // cannot do this job.
     static void _finishOtaTask() {
         _otaTaskHandle = nullptr;
         vTaskDelete(nullptr);
+    }
+
+    // For the validation after the reboot
+    static bool _saveOtaPendingState() {
+        char sha256Hex[SHA256_HEX_BUFFER_SIZE];
+        Preferences prefs;
+        if (!getOtherPartitionSha256(sha256Hex, sizeof(sha256Hex)) || !prefs.begin(PREFERENCES_NAMESPACE_MQTT, false)) {
+            LOG_ERROR("Failed to save OTA pending state for job %s", _otaCurrentJobId);
+            return false;
+        }
+        bool saved = prefs.putString(MQTT_PREFERENCES_OTA_JOB_ID_KEY, _otaCurrentJobId) > 0
+            && prefs.putString(MQTT_PREFERENCES_OTA_EXPECTED_SHA256_KEY, sha256Hex) > 0
+            && prefs.putBool(MQTT_PREFERENCES_OTA_PENDING_KEY, true) > 0;
+        prefs.end();
+        if (saved) LOG_DEBUG("Saved OTA pending state for job %s, expected SHA256: %s", _otaCurrentJobId, sha256Hex);
+        else LOG_ERROR("Failed to write OTA pending state for job %s", _otaCurrentJobId);
+        return saved;
     }
 
     static void _otaTask(void* parameter) {
@@ -2386,15 +2439,15 @@ namespace Mqtt
             if (otaSuccess || attempt == OTA_DOWNLOAD_MAX_ATTEMPTS) break;
 
             // A 4xx is the server refusing us, not a transient: an expired or
-            // malformed presigned URL answers 403 and will answer 403 for every
-            // remaining attempt. Retrying would spend the rest of the schedule,
-            // and delay the FAILED report by half an hour, on a request that
-            // cannot succeed.
+            // malformed presigned URL answers 403 for every remaining attempt.
+            // The next start gets a new URL, which only helps if this one worked
+            // at first.
             if (_otaAttempt.httpStatus >= 400 && _otaAttempt.httpStatus < 500) {
                 LOG_ERROR(
                     "OTA download refused with HTTP %d - not retryable, abandoning schedule",
                     _otaAttempt.httpStatus
                 );
+                if (attempt == 1) _otaFailureRetryable = false;
                 break;
             }
 
@@ -2414,49 +2467,20 @@ namespace Mqtt
             );
             LOG_WARNING("OTA download attempt %u failed - retrying in %llu ms", attempt, backoffDelay);
 
-            if (!_waitBeforeOtaRetry(backoffDelay)) break;
+            _extendOtaDeadline(backoffDelay + OTA_NO_PROGRESS_TIMEOUT);
+            if (!_waitBeforeOtaRetry(backoffDelay)) { // The meter is restarting: the job starts again after the boot
+                _finishOtaTask();
+                return;
+            }
         }
 
         if (otaSuccess) {
             LOG_INFO("OTA download successful for job %s. Preparing to reboot.", _otaCurrentJobId);
             
-            // Get the update partition that was just written
-            const esp_partition_t* update_partition = esp_ota_get_next_update_partition(NULL);
-            if (!update_partition) {
-                LOG_ERROR("Failed to get update partition");
-                _publishOtaStatus(_otaCurrentJobId, "FAILED", "partition_error");
-                _finishOtaTask();
-                return;
-            }
-            
-            // Read the app description from the new firmware to get its SHA256
-            esp_app_desc_t new_app_desc;
-            esp_err_t err = esp_ota_get_partition_description(update_partition, &new_app_desc);
-            if (err != ESP_OK) {
-                LOG_ERROR("Failed to get partition description: %s", esp_err_to_name(err));
-                _publishOtaStatus(_otaCurrentJobId, "FAILED", "sha256_read_error");
-                _finishOtaTask();
-                return;
-            }
-            
-            // Convert SHA256 to hex string
-            char sha256Hex[SHA256_HEX_BUFFER_SIZE];
-            sha256BytesToHex(new_app_desc.app_elf_sha256, sha256Hex, sizeof(sha256Hex));
-            
-            // Save OTA job ID, pending state, and expected SHA256 to Preferences
-            Preferences prefs;  
-            if (!prefs.begin(PREFERENCES_NAMESPACE_MQTT, false)) {  
-                LOG_ERROR("Failed to save OTA pending state - aborting OTA");  
-                _publishOtaStatus(_otaCurrentJobId, "FAILED", "preferences_error");  
-                _finishOtaTask();  
-                return;  
-            }  
-            prefs.putString(MQTT_PREFERENCES_OTA_JOB_ID_KEY, _otaCurrentJobId);
-            prefs.putBool(MQTT_PREFERENCES_OTA_PENDING_KEY, true);
-            prefs.putString(MQTT_PREFERENCES_OTA_EXPECTED_SHA256_KEY, sha256Hex);
-            prefs.end();
+            // The new firmware runs from the next restart on, so nothing from here can make the job fail. If it cannot
+            // be saved, the job is refused as already up to date after the boot, or installed again if forced.
+            if (_saveOtaPendingState()) _clearOtaStarts();
             _otaRebootPending = true;
-            LOG_DEBUG("Saved OTA pending state for job %s, expected SHA256: %s", _otaCurrentJobId, sha256Hex);
 
             // Publish IN_PROGRESS status (download complete, about to reboot)
             _publishOtaStatus(_otaCurrentJobId, "IN_PROGRESS", "rebooting");
@@ -2472,11 +2496,7 @@ namespace Mqtt
         } else {
             LOG_ERROR("OTA download failed for job %s after %u attempts: %s.", _otaCurrentJobId, attempt, _otaFailureReason);
 
-            // Publish failure status immediately. `reason` carries the specific
-            // cause set by _performOtaUpdate() / _verifyOtaSignature() (e.g.
-            // "signature_invalid", distinct from a plain "download_failed"); the
-            // detail that makes the failure diagnosable rides alongside it.
-            _publishOtaStatus(_otaCurrentJobId, "FAILED", _otaFailureReason, true, attempt);
+            _endFailedOtaStart(attempt);
         }
 
         // Clean up
@@ -2540,6 +2560,7 @@ namespace Mqtt
             }
         } else if (endsWith(topic, "jobs/notify-next") || endsWith(topic, "/get/accepted")) {
             // Single job execution response (notify-next OR specific job get accepted)
+            _cloudAnswered = true; // Whatever its content: a job gets here
             if (!doc["execution"].is<JsonObject>()) { LOG_DEBUG("Execution response missing 'execution' object, ignoring."); return false; } // An empty document is sent when the job queue is cleared, so null is expected
             if (!doc["execution"]["jobId"].is<const char*>()) { LOG_WARNING("Execution response missing jobId, ignoring."); return false; }
             if (!doc["execution"]["jobDocument"].is<JsonObject>()) { LOG_WARNING("Execution response missing jobDocument, ignoring."); return false; }
@@ -2565,50 +2586,51 @@ namespace Mqtt
         return true;
     }
 
-    // True when the message answers a clock check, which must not start the jobs it lists
-    static bool _handleCloudClockResponse(JsonDocument &doc) {
+    static void _checkClock(JsonDocument &doc) {
         const char* token = doc["clientToken"] | "";
-        if (!startsWith(token, CLOUD_CLOCK_CHECK_TOKEN_PREFIX)) return false;
+        if (!startsWith(token, CLOUD_CLOCK_CHECK_TOKEN_PREFIX)) return;
 
         uint64_t roundTrip = millis64() - strtoull(token + strlen(CLOUD_CLOCK_CHECK_TOKEN_PREFIX), nullptr, 10);
         if (roundTrip > CLOUD_CLOCK_CHECK_MAX_ROUND_TRIP) {
             LOG_DEBUG("Cloud clock check took %llu ms, too long to be used", roundTrip);
-            return true;
+            return;
         }
         CustomTime::onCloudTime(doc["timestamp"] | 0ULL, (uint32_t)roundTrip);
-        _nextCloudClockCheckMillis = millis64() + CLOUD_CLOCK_CHECK_INTERVAL;
-        return true;
+    }
+
+    static void _scheduleJobsRequest(uint32_t interval) {
+        if (_otaStarts.count > 0) interval = CLOUD_JOBS_REQUEST_UNFINISHED_INTERVAL;
+        _nextJobsRequestMillis = millis64() + interval;
     }
 
     static void _handleJobListResponse(JsonDocument &doc) {
-        // Handle queued jobs first
-        if (doc["queuedJobs"].is<JsonArray>()) {
-            JsonArray queuedJobs = doc["queuedJobs"].as<JsonArray>();
-            LOG_DEBUG("Found %d queued job(s)", queuedJobs.size());
-            
-            for (JsonVariant job : queuedJobs) {
-                if (job["jobId"].is<const char*>()) {
-                    const char* jobId = job["jobId"].as<const char*>();
-                    LOG_INFO("Requesting details for queued job: %s", jobId);
-                    _publishOtaJobDetail(jobId);
-                    break; // Process only the first job to avoid overwhelming the device
-                }
+        _checkClock(doc);
+        if (doc["queuedJobs"].size() + doc["inProgressJobs"].size() == 0) {
+            _cloudAnswered = true; // With a job listed, only once the job itself arrives
+            if (!_isOtaBusy()) { // Cancelled or timed out
+                _clearOtaStarts();
+                if (_updateBoot) setRestartSystem("No firmware update to go on with");
             }
         }
-        
-        // Handle in-progress jobs
-        if (doc["inProgressJobs"].is<JsonArray>()) {
-            JsonArray inProgressJobs = doc["inProgressJobs"].as<JsonArray>();
-            LOG_DEBUG("Found %d in-progress job(s)", inProgressJobs.size());
-            
-            for (JsonVariant job : inProgressJobs) {
-                if (job["jobId"].is<const char*>()) {
-                    const char* jobId = job["jobId"].as<const char*>();
-                    LOG_INFO("Requesting details for in-progress job: %s", jobId);
-                    _publishOtaJobDetail(jobId);
-                    break; // Process only the first job
-                }
+        _scheduleJobsRequest(CLOUD_JOBS_REQUEST_INTERVAL);
+
+        const char* const lists[] = {"queuedJobs", "inProgressJobs"};
+
+        // The job under way comes before any other, which would clear its count
+        for (const char* list : lists) {
+            for (JsonVariant job : doc[list].as<JsonArray>()) {
+                if (!_isJobUnderWay(job["jobId"] | "")) continue;
+                _publishOtaJobDetail(_otaStarts.jobId);
+                return;
             }
+        }
+
+        // Only the first of each list, to avoid overwhelming the device
+        for (const char* list : lists) {
+            const char* jobId = doc[list][0]["jobId"] | "";
+            if (strlen(jobId) == 0) continue;
+            LOG_INFO("Requesting details for the first of %zu job(s) in %s: %s", doc[list].size(), list, jobId);
+            _publishOtaJobDetail(jobId);
         }
     }
 
@@ -2625,12 +2647,19 @@ namespace Mqtt
         JsonVariant forceVariant = doc["execution"]["jobDocument"]["force"];
         bool force = forceVariant.is<bool>() ? forceVariant.as<bool>() : false;
 
+        // Asked for while it was still in the list, and ended meanwhile
+        const char* status = doc["execution"]["status"] | "QUEUED";
+        if (strcmp(status, "QUEUED") != 0 && strcmp(status, "IN_PROGRESS") != 0) {
+            LOG_DEBUG("Skipping OTA job '%s' - already %s", jobId, status);
+            return;
+        }
+
         // This job is the one currently being validated post-reboot: its target
         // version now equals FIRMWARE_BUILD_VERSION, which would otherwise hit the
         // "already up to date" branch below and publish REJECTED - a terminal status
         // that then makes the validation task's later SUCCEEDED publish be refused
         // by AWS IoT Jobs (terminal states cannot transition again).
-        if (_otaValidationTaskHandle != nullptr && strcmp(jobId, _otaCurrentJobId) == 0) {
+        if (_otaValidationPending && strcmp(jobId, _otaCurrentJobId) == 0) {
             LOG_DEBUG("Job '%s' is the one currently being validated, skipping re-evaluation", jobId);
             return;
         }
@@ -2710,21 +2739,29 @@ namespace Mqtt
             return;
         }
 
-        // Check if there is already an OTA job being downloaded
-        if (_otaTaskHandle != nullptr) {
-            LOG_DEBUG("Skipping OTA job '%s' - download already in progress", jobId);
+        // Check if there is already an OTA job being downloaded, or a reboot pending, after a successful download or to go
+        // on with a failed one. Between download success and reboot, MQTT may reconnect and the job still shows
+        // IN_PROGRESS on AWS, which would otherwise trigger a second download.
+        if (_isOtaBusy()) {
+            LOG_DEBUG("Skipping OTA job '%s' - download or reboot already in progress", jobId);
             return;
         }
 
-        // Check if a successful download is awaiting reboot for validation.
-        // Between download success and reboot, MQTT may reconnect and the job still
-        // shows IN_PROGRESS on AWS, which would otherwise trigger a second download.
-        if (_otaRebootPending) {
-            LOG_DEBUG("Skipping OTA job '%s' - reboot pending after successful download", jobId);
+        // A job that crashes the meter must not take the boot recovery to a rollback or a factory reset
+        if (_isJobUnderWay(jobId) && BootRecovery::escalatesAtNextCrash()) {
+            LOG_DEBUG("Skipping OTA job '%s' - waiting for a stable boot", jobId);
             return;
         }
 
         LOG_INFO("Received OTA Job '%s'. Firmware URL length: %d", jobId, strlen(url));
+
+        // Before anything that could crash
+        if (!_countOtaStart(jobId)) {
+            LOG_ERROR("Job '%s' has no starts left, giving up", jobId);
+            _publishOtaStatus(jobId, "FAILED", "interrupted");
+            return;
+        }
+        _extendOtaDeadline();
 
         // Acknowledge the job and set status to IN_PROGRESS
         _publishOtaStatus(jobId, "IN_PROGRESS", "downloading");
@@ -2741,19 +2778,97 @@ namespace Mqtt
         // Before the download takes the heap: the LAN sockets are gone when this returns.
         Tunnel::closeAndWait(TunnelLogic::CloseReason::OTA_STARTED, TUNNEL_OTA_CLOSE_WAIT_MS);
 
-        LOG_DEBUG("Starting OTA task with %d bytes stack", OTA_TASK_STACK_SIZE);
+        _startOta();
+    }
 
-        BaseType_t result = xTaskCreate(
-            _otaTask, 
-            OTA_TASK_NAME, 
-            OTA_TASK_STACK_SIZE, 
-            nullptr,
-            OTA_TASK_PRIORITY, 
-            &_otaTaskHandle);
+    // The update across restarts, see OTA_MAX_STARTS
+    // ----------------------------------------------
 
-        if (result != pdPASS) {
-            LOG_ERROR("Failed to create OTA task");
+    static void _saveOtaStarts() {
+        OtaStarts saved;
+        Preferences prefs;
+        if (prefs.begin(PREFERENCES_NAMESPACE_MQTT, false)) {
+            prefs.putBytes(MQTT_PREFERENCES_OTA_STARTS_KEY, &_otaStarts, sizeof(_otaStarts));
+            prefs.getBytes(MQTT_PREFERENCES_OTA_STARTS_KEY, &saved, sizeof(saved));
+            prefs.end();
         }
+        _otaStartsSaved = memcmp(&saved, &_otaStarts, sizeof(saved)) == 0;
+    }
+
+    static void _clearOtaStarts() {
+        if (_otaStarts.count == 0) return;
+        _otaStarts = {};
+        _saveOtaStarts();
+    }
+
+    static bool _isJobUnderWay(const char* jobId) { return _otaStarts.count > 0 && strcmp(jobId, _otaStarts.jobId) == 0; }
+
+    // The maintenance task restarts the meter at the deadline
+    static void _extendOtaDeadline(uint32_t timeoutMs) { _otaDeadlineSec = (uint32_t)((millis64() + timeoutMs) / 1000); }
+
+    void checkUpdateBoot() {
+        Preferences prefs;
+        if (!prefs.begin(PREFERENCES_NAMESPACE_MQTT, true)) return;
+        prefs.getBytes(MQTT_PREFERENCES_OTA_STARTS_KEY, &_otaStarts, sizeof(_otaStarts));
+        bool cloudEnabled = prefs.getBool(MQTT_PREFERENCES_IS_CLOUD_SERVICES_ENABLED_KEY, !globalCommunityMode);
+        prefs.end();
+        if (_otaStarts.count != 1 || !cloudEnabled || globalCommunityMode || BootRecovery::isDegraded() || !SetupCheck::isSetupDone()) return;
+
+        _otaStarts.count++; // Even if the job does not come back: the boot after this one is a normal one
+        _saveOtaStarts();
+        if (!_otaStartsSaved) return;
+        _updateBoot = true;
+        _extendOtaDeadline();
+        LOG_INFO("Update boot: the web server and the local integrations stay off until the firmware update ends");
+    }
+
+    bool isUpdateBoot() { return _updateBoot; }
+
+    // False if the job has no starts left
+    static bool _countOtaStart(const char* jobId) {
+        bool underWay = _isJobUnderWay(jobId);
+        if (!underWay) {
+            _otaStarts = {};
+            snprintf(_otaStarts.jobId, sizeof(_otaStarts.jobId), "%s", jobId);
+        }
+        if (_otaStarts.count >= OTA_MAX_STARTS) return false;
+        if (underWay && _updateBoot) return true; // Counted at boot
+        _otaStarts.count++;
+        _saveOtaStarts();
+        return true;
+    }
+
+    static void _startOta() {
+        LOG_DEBUG("Starting OTA task with %d bytes stack", OTA_TASK_STACK_SIZE);
+        if (xTaskCreate(_otaTask, OTA_TASK_NAME, OTA_TASK_STACK_SIZE, nullptr, OTA_TASK_PRIORITY, &_otaTaskHandle) == pdPASS) return;
+
+        _otaAttempt = {};
+        _otaAttempt.error = ESP_ERR_NO_MEM;
+        _sampleOtaHeap();
+        LOG_ERROR("Failed to create OTA task (free %lu, maxAlloc %lu)", _otaAttempt.freeHeap, _otaAttempt.maxAlloc);
+        snprintf(_otaFailureReason, sizeof(_otaFailureReason), "no_memory");
+        _otaFailureRetryable = true;
+        _endFailedOtaStart(0);
+    }
+
+    static void _endFailedOtaStart(uint8_t attemptsMade) {
+        bool startsAgain = _otaFailureRetryable && _otaStartsSaved && _otaStarts.count < OTA_MAX_STARTS;
+        _otaRebootPending = startsAgain || _updateBoot;
+        if (!startsAgain) { // If this last status gets lost the job comes back: it is reported again, not started
+            _otaStarts.count = OTA_MAX_STARTS;
+            _saveOtaStarts();
+        }
+
+        // IN_PROGRESS is not final: the cloud sends the job again after the boot, with a new URL
+        if (startsAgain) _publishOtaStatus(_otaCurrentJobId, "IN_PROGRESS", "restarting_to_retry", true, attemptsMade);
+        else _publishOtaStatus(_otaCurrentJobId, "FAILED", _otaFailureReason, true, attemptsMade);
+
+        if (!_otaRebootPending) {
+            _otaDeadlineSec = 0;
+            return;
+        }
+        delay(2000); // Let the status flush
+        setRestartSystem(startsAgain ? "Start the firmware update again" : "Firmware update failed, back to a normal boot");
     }
 
     static void _handleAwsIotJobMessage(const char* message, const char* topic) {
@@ -2767,7 +2882,6 @@ namespace Mqtt
             return;
         }
 
-        if (_handleCloudClockResponse(doc)) return;
         if (endsWith(topic, "jobs/get/accepted")) _handleJobListResponse(doc);
         else if (endsWith(topic, "jobs/notify-next") || strstr(topic, "/get/accepted") != nullptr) _handleSingleJobExecution(doc);
     }
@@ -3050,13 +3164,6 @@ namespace Mqtt
         _publishMqtt.crash = false;
     }
 
-    static void _publishOtaJobsRequest() {
-        // Failure is already logged in _publishOtaJobsRequestJson()
-        if (!_publishOtaJobsRequestJson()) return;
-
-        _publishMqtt.requestOta = false;
-    }
-
     static void _publishLog(const LogEntry& entry)
     {
         char logTopic[sizeof(_mqttTopicLog) + 8 + 2]; // 8 is the maximum size of the log level string
@@ -3120,8 +3227,7 @@ namespace Mqtt
         if (_publishMqtt.systemDynamic && _readyForReliable()) _publishSystemDynamic();
         if (_publishMqtt.statistics && _readyForReliable()) _publishStatistics();
         if (_publishMqtt.crash && _readyForReliable()) _publishCrash();
-        if (_publishMqtt.requestOta) {_publishOtaJobsRequest(); if (_cloudSessionLost("OTA request")) return;}
-        if (millis64() >= _nextCloudClockCheckMillis) _publishCloudClockCheck();
+        if (millis64() >= _nextJobsRequestMillis && !_isOtaBusy()) _publishJobsRequest();
     }
 
     static void _checkIfPublishMeterNeeded() {
@@ -3247,25 +3353,6 @@ namespace Mqtt
         if (_heldCaptureCount == 0) return;
         OfflineEnergy::append(_heldCapture, _heldCaptureCount, _heldCaptureGeneration);
         _heldCaptureCount = 0;
-    }
-
-    static void _checkCloudOutageRestart(bool linkUp, bool connected) {
-        uint64_t now = millis64();
-        uint64_t elapsed = now - _lastOutageTickMillis;
-        _lastOutageTickMillis = now;
-
-        if (connected) {
-            _cloudOutageLinkUpMillis = 0;
-            return;
-        }
-        if (!linkUp) return; // Link recovery belongs to the network layer
-        _cloudOutageLinkUpMillis += elapsed;
-
-        if (_cloudOutageLinkUpMillis >= MQTT_MAX_DISCONNECTED_BEFORE_RESTART_MS && !_cloudOutageRestartRequested) {
-            _cloudOutageRestartRequested = true;
-            LOG_ERROR("No MQTT connection for %llu ms with the network link up. Restarting device...", _cloudOutageLinkUpMillis);
-            setRestartSystem("No MQTT connection for 24 hours");
-        }
     }
 
     static void _checkOfflineEnergyCapture(bool connected) {
@@ -3430,21 +3517,13 @@ namespace Mqtt
             // Publish data on connection (except meter and crash)
             _publishMqtt.systemDynamic = true;
             _publishMqtt.statistics = true;
-            _publishMqtt.requestOta = true;
-            _nextCloudClockCheckMillis = 0;
+            _nextJobsRequestMillis = 0;
 
             return true;
         } else {
             int32_t currentState = _clientMqtt.state();
             _mqttConnectionAttempt++;
             statistics.mqttConnectionErrors++;
-
-            if (currentState == ReliableMqtt::BAD_CREDENTIALS || currentState == ReliableMqtt::UNAUTHORIZED) {
-                LOG_ERROR("MQTT connection failed due to authorization error (%s, %d). Stopping MQTT task; check factory certificates",
-                          _getMqttStateReason(currentState), currentState);
-                _task.stopRequested = true;
-                return false;
-            }
 
             uint64_t backoffDelay = calculateExponentialBackoff(_mqttConnectionAttempt, MQTT_INITIAL_RETRY_INTERVAL, MQTT_MAX_RETRY_INTERVAL, MQTT_RETRY_MULTIPLIER);
             _nextMqttConnectionAttemptMillis = millis64() + backoffDelay;
@@ -3734,27 +3813,9 @@ namespace Mqtt
         return CrashPublishOutcome::Published;
     }
 
-    static bool _publishOtaJobsRequestJson() {
-        SpiRamAllocator allocator;
-        JsonDocument doc(&allocator); // This could be empty, but we send the time anyway
-        doc["unixTime"] = CustomTime::getUnixTimeMilliseconds();
-
-        char topic[MQTT_TOPIC_BUFFER_SIZE];
-        _constructMqttTopicReservedThings("jobs/get", topic, sizeof(topic));
-
-        if (!_publishJson(doc, topic)) {
-            if (_cloudSessionLost("OTA request")) LOG_DEBUG("Failed to publish OTA request");
-            else LOG_ERROR("Failed to publish OTA request");
-            return false;
-        }
-
-        LOG_DEBUG("OTA request published successfully");
-        return true;
-    }
-
-    static void _publishCloudClockCheck() {
+    static void _publishJobsRequest() {
         // Set before the outcome is known: a failure or a lost response waits for the retry interval
-        _nextCloudClockCheckMillis = millis64() + CLOUD_CLOCK_CHECK_RETRY_INTERVAL;
+        _scheduleJobsRequest(CLOUD_JOBS_REQUEST_RETRY_INTERVAL);
 
         char token[sizeof(CLOUD_CLOCK_CHECK_TOKEN_PREFIX) + 20]; // 20: digits of a uint64_t
         snprintf(token, sizeof(token), CLOUD_CLOCK_CHECK_TOKEN_PREFIX "%llu", millis64());
@@ -3765,7 +3826,7 @@ namespace Mqtt
 
         char topic[MQTT_TOPIC_BUFFER_SIZE];
         _constructMqttTopicReservedThings("jobs/get", topic, sizeof(topic));
-        if (!_publishJson(doc, topic)) LOG_DEBUG("Failed to publish the cloud clock check");
+        if (!_publishJson(doc, topic)) LOG_DEBUG("Failed to publish the jobs request");
     }
 
     static void _publishOtaJobDetail(const char* jobId) {
@@ -3908,7 +3969,7 @@ namespace Mqtt
         _settleReliable();
         if (_clientMqtt.isInFlight()) _cloudSessionLost(_reliableName(_lastReliable));
 
-        Collector::setOtaBusy(_otaTaskHandle != nullptr || _otaRebootPending);
+        Collector::setOtaBusy(_isOtaBusy());
         Collector::setCloudConnected(wifiOk && mqttConnected && mqttLoopOk);
         if (!wifiOk || !mqttConnected || !mqttLoopOk) {
             LOG_DEBUG(
@@ -4077,6 +4138,9 @@ namespace Mqtt
 
         if (_publishJson(doc, fullTopic)) {
             LOG_DEBUG("Published OTA status '%s' for job %s", status, jobId);
+            if (strcmp(status, "IN_PROGRESS") == 0) return true;
+            if (_isJobUnderWay(jobId) && strcmp(status, "FAILED") != 0) _clearOtaStarts();
+            if (_updateBoot && !_isOtaBusy()) setRestartSystem("No firmware update to go on with");
             return true;
         }
         LOG_ERROR("Failed to publish OTA status '%s' for job %s", status, jobId);
@@ -4091,7 +4155,7 @@ namespace Mqtt
         }
 
         bool otaPending = prefs.getBool(MQTT_PREFERENCES_OTA_PENDING_KEY, false);
-        char jobId[NAME_BUFFER_SIZE];
+        char jobId[OTA_JOB_ID_BUFFER_SIZE];
         memset(jobId, 0, sizeof(jobId));
         prefs.getString(MQTT_PREFERENCES_OTA_JOB_ID_KEY, jobId, sizeof(jobId));
         prefs.end();
@@ -4106,6 +4170,8 @@ namespace Mqtt
         // Copy job ID to global variable for validation task
         snprintf(_otaCurrentJobId, sizeof(_otaCurrentJobId), "%s", jobId);
 
+        _otaValidationPending = true;
+
         // Create validation task to monitor stability
         LOG_DEBUG("Starting OTA validation task with %d bytes stack", OTA_VALIDATION_TASK_STACK_SIZE);
         
@@ -4118,9 +4184,8 @@ namespace Mqtt
             &_otaValidationTaskHandle);
 
         if (result != pdPASS) {
-            LOG_ERROR("Failed to create OTA validation task");
+            LOG_ERROR("Failed to create OTA validation task, trying again later");
             _otaValidationTaskHandle = nullptr;
-            clearOtaPendingState();
         }
     }
 
@@ -4181,9 +4246,9 @@ namespace Mqtt
     // The job stays IN_PROGRESS on AWS until this report lands, so one lost to an MQTT
     // outage at the end of the validation window would surface as TIMED_OUT on a meter
     // already running the new firmware. Retry until published or the job has timed out
-    // on AWS anyway. The task stays alive meanwhile, so the _otaValidationTaskHandle
-    // guards in _handleSingleJobExecution keep the job from being re-evaluated as
-    // REJECTED (already_up_to_date) and keep _otaCurrentJobId from being overwritten.
+    // on AWS anyway. The task stays alive meanwhile, so the guards in
+    // _handleSingleJobExecution keep the job from being re-evaluated as REJECTED
+    // (already_up_to_date) and keep _otaCurrentJobId from being overwritten.
     // A reboot before it lands keeps the persisted pending state, and the next boot
     // validates and reports again. Retries wait for the MQTT task's own connection fact:
     // asking the client from this task would wait for a whole connect in progress.
@@ -4207,6 +4272,7 @@ namespace Mqtt
             LOG_INFO("OTA update completed and reported as %s", status);
         }
         clearOtaPendingState();
+        _otaValidationPending = false;
         _otaValidationTaskHandle = nullptr;
         vTaskDelete(nullptr);
     }
