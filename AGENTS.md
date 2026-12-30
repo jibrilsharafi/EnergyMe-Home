@@ -2,6 +2,16 @@
 
 Open-source residential energy monitor. ESP32-S3-N16R2 (16 MB flash, 2 MB PSRAM), Arduino 3.x via pioarduino + PlatformIO. Measures up to 16 circuits via ADE7953 (SPI) + 74HC4067 mux. Exposes web UI, REST API, MQTT (AWS IoT + local), InfluxDB, Modbus TCP.
 
+## Highest risk: a meter that cannot be updated remotely
+
+A meter that no longer takes updates from the cloud can only be fixed by going there. It is the worst failure of this project, worse than a crash or lost data. For any change that touches internal RAM, tasks, the MQTT client, the network or the boot:
+
+- **The cloud update must keep working.** Its task needs one free block of internal RAM as large as its stack (`OTA_TASK_STACK_SIZE`, 8 KB). On a Home Pro what runs out is the largest free block (`ESP.getMaxAllocHeap()`), not the total free heap.
+- **No failure on that path may end with only a log line.** Every cause, known or not, gets the same remedy (see `OTA_MAX_STARTS`): the meter restarts and tries again, a limited number of times, then reports the job as failed, so that it can be sent again. Do not add a special case for a single cause.
+- **Nothing watches over itself.** The maintenance task restarts a meter that gets no answer from the cloud about its updates, and a timer that needs no free memory restarts it if that task stops.
+- **The `restart` command must always work**, as the last way out from remote.
+- **Test an update that really installs** on a bench meter before merging, not only the download or the build.
+
 ## Project layout
 
 ```
@@ -57,7 +67,7 @@ v6.1 (current): Y1 absent on PCB - 15 mux channels + 1 direct ADE7953 input = **
 
 - Mandatory mutex on any non-atomic shared state. Keep critical sections short - copy needed data under the mutex, release, then act on the copy.
 - Graceful shutdown via task notifications (`ulTaskNotifyTake`); task self-deletes with `vTaskDelete(NULL)`.
-- All task stacks are **internal RAM** (plain `xTaskCreate()`), regardless of whether the task touches flash. PSRAM-backed task stacks were tried in the past and dropped due to problems; PSRAM is still used extensively for buffers/queues (`ps_malloc`, `SpiRamAllocator`), just not task stacks.
+- All task stacks are **internal RAM** (plain `xTaskCreate()`, except the maintenance task, whose static stack cannot fail for lack of memory), regardless of whether the task touches flash. PSRAM-backed task stacks were tried in the past and dropped due to problems; PSRAM is still used extensively for buffers/queues (`ps_malloc`, `SpiRamAllocator`), just not task stacks.
 
 ## Secrets / provisioning
 
