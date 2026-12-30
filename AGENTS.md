@@ -8,7 +8,7 @@ A meter that no longer takes updates from the cloud can only be fixed by going t
 
 - **The cloud update must keep working.** Its task needs one free block of internal RAM as large as its stack (`OTA_TASK_STACK_SIZE`, 8 KB). On a Home Pro what runs out is the largest free block (`ESP.getMaxAllocHeap()`), not the total free heap.
 - **No failure on that path may end with only a log line.** Every cause, known or not, gets the same remedy (see `OTA_MAX_STARTS`): the meter restarts and tries again, a limited number of times, then reports the job as failed, so that it can be sent again. Do not add a special case for a single cause.
-- **Nothing watches over itself.** The maintenance task restarts a meter that gets no answer from the cloud about its updates, and a timer that needs no free memory restarts it if that task stops.
+- **Nothing watches over itself.** The maintenance task restarts a meter that gets no answer from the cloud about its updates, or lacks the memory to stay connected, and the next boot first looks for an update with all the memory free. A timer that needs no free memory restarts it if that task stops.
 - **The `restart` command must always work**, as the last way out from remote.
 - **Test an update that really installs** on a bench meter before merging, not only the download or the build.
 

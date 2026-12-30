@@ -30,6 +30,7 @@ namespace BootRecovery
     // requestExit()/markStable(): single-byte values, read without a lock.
     static Stage _stage = Stage::Normal;
     static uint8_t _unstableBoots = 0;
+    static bool _lastBootFailed = false;
 
     static ResetKind _classifyReset(esp_reset_reason_t reason) {
         switch (reason) {
@@ -112,6 +113,7 @@ namespace BootRecovery
         bool deliberate = _deliberateRestart == DELIBERATE_RESTART_MAGIC;
         _deliberateRestart = 0;
         esp_reset_reason_t reason = esp_reset_reason();
+        _lastBootFailed = BootRecoveryLogic::isUnstableBoot(_classifyReset(reason), deliberate);
 
         char firmwareId[BOOT_RECOVERY_FIRMWARE_ID_BUFFER_SIZE] = {};
         _runningFirmwareId(firmwareId, sizeof(firmwareId));
@@ -206,6 +208,7 @@ namespace BootRecovery
         _deliberateRestart = DELIBERATE_RESTART_MAGIC;
     }
 
+    bool lastBootFailed() { return _lastBootFailed; }
     bool escalatesAtNextCrash() { return _unstableBoots + 1 >= BootRecoveryLogic::UNSTABLE_BOOTS_TO_ESCALATE; }
 
     bool markStable() {

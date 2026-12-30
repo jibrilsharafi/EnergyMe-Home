@@ -76,7 +76,16 @@ The device SHALL count the starts of a job in persistent storage, together with 
 
 A job SHALL start at most three times, then be reported as `FAILED` with the cause, so that it can be sent again. A start whose count cannot be saved SHALL be the last one. A job that is delivered again after its third start, or after it was reported as `FAILED`, SHALL NOT start: it SHALL be reported as `FAILED` with reason `interrupted`. An execution that has already ended in the cloud SHALL be ignored.
 
-The boot after the first start SHALL be an update boot: the web server, Modbus TCP, the local MQTT client and the InfluxDB client do not run, which leaves their memory to the update. An update boot SHALL happen once per count, also if the job does not come back, and SHALL end in a restart as soon as there is no job to go on with. It SHALL NOT happen when the cloud services are disabled, and SHALL NOT replace a recovery boot.
+The boot after the first start SHALL be an update boot: the web server, Modbus TCP, the local MQTT client and the InfluxDB client do not run, which leaves their memory to the update. An update boot SHALL happen once per count, also if the job does not come back, and SHALL end in a restart as soon as the cloud answers that there are no jobs. It SHALL NOT happen when the cloud services are disabled, and SHALL NOT replace a recovery boot.
+
+So that the cloud can replace a firmware that never leaves enough memory, there SHALL also be an update boot:
+
+- after the device restarted because it had no answer from the cloud or not enough memory;
+- after a boot that lasted at least 3 minutes and ended in a crash, or in a restart that nobody asked for, while the device was not connected to the cloud. Shorter boots belong to the boot recovery.
+
+Such an update boot SHALL NOT change the count of a job under way, and SHALL NOT follow another update boot or interrupt the starts of a job.
+
+A job that still waits for its final status in an update boot SHALL be reported without the stability period, which would leave no time for the next job. If that update boot is not one of the starts of a job, the firmware crashed or ran out of memory before it was validated: the job SHALL be reported as `FAILED` with reason `unstable_after_update`.
 
 A job that has already started SHALL NOT start again while one more crash would take the boot recovery to a rollback or a factory reset: it SHALL wait for the boot to be stable.
 
@@ -113,6 +122,16 @@ The count SHALL be cleared when its job ends without a failure, when the device 
 - **WHEN** the cloud answers an update boot that there are no jobs
 - **THEN** the device restarts into a normal boot
 
+#### Scenario: The device crashes while cut off from the cloud
+
+- **WHEN** the device, not connected to the cloud, crashes after 10 minutes
+- **THEN** the next boot is an update boot
+
+#### Scenario: The new firmware never leaves enough memory
+
+- **WHEN** a new firmware leaves too little memory to stay connected, and another job is sent
+- **THEN** the device restarts into an update boot and installs the firmware of that job
+
 ### Requirement: An OTA job that does not go forward ends in a restart
 
 A download that receives no data for 60 seconds SHALL be treated as a failed attempt: the HTTP client would wait forever for a server that went silent. When a job makes no progress for 5 minutes, waits between attempts excluded, or an update boot starts no job in that time, the device SHALL restart.
@@ -133,6 +152,8 @@ While connected, the device SHALL ask the cloud for its jobs on every connection
 
 With the cloud services enabled and the network link up, a device that gets no answer to that request for 24 hours SHALL restart, whatever the cause: no connection, a missing or stuck task, a lost subscription, a job that is listed and never arrives. A refused login SHALL be retried like any other failed connection. When the MQTT task should be running and is not, the device SHALL try to create it again at every maintenance check.
 
+The device SHALL restart much earlier when, since the connection last held for a whole minute, the largest free block of internal memory was below 8 KB for a total of 10 minutes. It SHALL NOT do so in its first 30 minutes of uptime, so that a restart that does not help is not repeated too often, nor during an update, which has its own deadline. An internet outage with so little memory SHALL count too: no connection works without memory, so the device cannot tell the two apart.
+
 These checks SHALL run in the maintenance task, and a timer SHALL restart the device when that task has not run its checks for 15 minutes, or when an accepted restart does not complete. The timer SHALL be created at the start of the boot, so that it needs no free memory when it fires, and its restart SHALL NOT wait for any other task.
 
 A restart by the timer that nobody asked for SHALL count as a failed boot for the boot recovery, and a boot SHALL count as stable only once the maintenance task runs, so that a firmware that always hangs during the boot is rolled back.
@@ -146,6 +167,26 @@ A restart by the timer that nobody asked for SHALL count as a failed boot for th
 
 - **WHEN** the device publishes its data but receives no answer about its jobs for 24 hours
 - **THEN** it restarts
+
+#### Scenario: Not enough memory to stay connected
+
+- **WHEN** the device has been up for 30 minutes, and for 10 minutes the connection has not held for lack of internal memory
+- **THEN** the device restarts, looks for a job in an update boot, and without one goes back to a normal boot
+
+#### Scenario: Internet outage
+
+- **WHEN** the internet is not reachable, and the largest free block of internal memory is 8 KB or more
+- **THEN** the device does not restart for lack of memory
+
+#### Scenario: Internet outage with little memory
+
+- **WHEN** the internet is not reachable, and the largest free block of internal memory is below 8 KB for a total of 10 minutes
+- **THEN** the device restarts as when it lacks the memory to stay connected, not before 30 minutes of uptime
+
+#### Scenario: Little memory but connected
+
+- **WHEN** little internal memory is free and the connection holds
+- **THEN** the device does not restart
 
 #### Scenario: No memory for the MQTT task at boot
 

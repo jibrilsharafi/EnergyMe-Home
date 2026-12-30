@@ -166,12 +166,17 @@ namespace Mqtt
     static bool _otaRebootPending = false;
     static bool _otaValidationPending = false; // _otaCurrentJobId waits for its final status, even without its task
     static bool _updateBoot = false;
+    // For the next boot: survives a restart, and needs no memory to be set
+    static constexpr uint32_t UPDATE_BOOT_REQUEST_MAGIC = 0x0DA7EB01u;
+    static constexpr uint32_t UPDATE_BOOT_AFTER_CRASH_MAGIC = 0x0DA7EB02u; // Only if this boot ends in a crash
+    RTC_NOINIT_ATTR static uint32_t _updateBootRequest;
     struct OtaStarts {
         uint8_t count = 0; // 0 without a job under way
         char jobId[OTA_JOB_ID_BUFFER_SIZE] = "";
     };
     static OtaStarts _otaStarts; // Kept across reboots
     static bool _otaStartsSaved = false; // Without a saved count there would be no end to the restarts
+    static bool _otaStartCountedAtBoot = false;
     static volatile uint32_t _otaDeadlineSec = 0; // Uptime. 0 with no update under way
 
     // One download attempt: the counters the HTTP event handler fills in as it
@@ -1190,6 +1195,8 @@ namespace Mqtt
     void supervise() {
         static uint64_t lastCheckMs = 0;
         static uint64_t silenceMs = 0;
+        static uint64_t lowMemoryMs = 0;
+        static uint64_t lastConnections = 0;
         uint64_t elapsedMs = millis64() - lastCheckMs;
         lastCheckMs += elapsedMs;
         if (isRestartInProgress()) return;
@@ -1204,15 +1211,33 @@ namespace Mqtt
             releaseMutex(&_configMutex);
         }
 
+        bool sessionHeld = _lastConnectedState && statistics.mqttConnections == lastConnections; // For the whole time since the last check
+        lastConnections = statistics.mqttConnections;
+        bool cutOff = cloudExpected && !sessionHeld && !_isOtaBusy(); // An update has its own deadline
+        if (!cutOff) lowMemoryMs = 0; // One check with enough memory does not reset it: a dropped session frees its own for a while
         if (!cloudExpected || _cloudAnswered) {
             _cloudAnswered = false;
             silenceMs = 0;
-            return;
         }
-        if (CustomNet::isFullyConnected()) silenceMs += elapsedMs; // Link recovery belongs to the network layer
-        if (silenceMs < CLOUD_MAX_SILENCE_BEFORE_RESTART_MS) return;
-        silenceMs = 0;
-        setRestartSystem("No answer from the cloud for 24 hours");
+        // Short of memory, a meter can also crash before the checks below restart it. Crashes in the first minutes belong to the boot recovery
+        if (_updateBootRequest != UPDATE_BOOT_REQUEST_MAGIC) { // Set by a restart that still waits for the minimum uptime
+            bool afterCrash = cutOff && !_updateBoot && millis64() >= COUNTERS_RESET_TIMEOUT;
+            _updateBootRequest = afterCrash ? UPDATE_BOOT_AFTER_CRASH_MAGIC : 0;
+        }
+        if (!cloudExpected || !CustomNet::isFullyConnected()) return; // Link recovery belongs to the network layer
+
+        silenceMs += elapsedMs;
+        size_t largestBlock = heap_caps_get_largest_free_block(MALLOC_CAP_DMA); // What TLS needs. ESP.getMaxAllocHeap() also counts the RTC memory
+        if (cutOff && largestBlock < CLOUD_MIN_FREE_BLOCK) lowMemoryMs += elapsedMs;
+        // Also in an internet outage: with so little memory the network does not work either, so there is no way to tell
+        if (lowMemoryMs >= CLOUD_MAX_LOW_MEMORY_BEFORE_RESTART_MS && millis64() >= CLOUD_MIN_UPTIME_BEFORE_LOW_MEMORY_RESTART_MS) {
+            LOG_ERROR("Not enough memory to stay connected to the cloud (free %lu, largest block %zu)", ESP.getFreeHeap(), largestBlock);
+            lowMemoryMs = 0;
+            restartIntoUpdateBoot("Not enough memory to stay connected to the cloud");
+        } else if (silenceMs >= CLOUD_MAX_SILENCE_BEFORE_RESTART_MS) {
+            silenceMs = 0;
+            restartIntoUpdateBoot("No answer from the cloud for 24 hours");
+        }
     }
 
     static void _resetTaskState() {
@@ -2481,6 +2506,7 @@ namespace Mqtt
             // be saved, the job is refused as already up to date after the boot, or installed again if forced.
             if (_saveOtaPendingState()) _clearOtaStarts();
             _otaRebootPending = true;
+            _updateBootRequest = 0; // A crash from here on says nothing about the new firmware
 
             // Publish IN_PROGRESS status (download complete, about to reboot)
             _publishOtaStatus(_otaCurrentJobId, "IN_PROGRESS", "rebooting");
@@ -2599,7 +2625,7 @@ namespace Mqtt
     }
 
     static void _scheduleJobsRequest(uint32_t interval) {
-        if (_otaStarts.count > 0) interval = CLOUD_JOBS_REQUEST_UNFINISHED_INTERVAL;
+        if (_otaStarts.count > 0 || _updateBoot) interval = CLOUD_JOBS_REQUEST_UNFINISHED_INTERVAL;
         _nextJobsRequestMillis = millis64() + interval;
     }
 
@@ -2807,22 +2833,36 @@ namespace Mqtt
     static void _extendOtaDeadline(uint32_t timeoutMs) { _otaDeadlineSec = (uint32_t)((millis64() + timeoutMs) / 1000); }
 
     void checkUpdateBoot() {
+        bool requested = _updateBootRequest == UPDATE_BOOT_REQUEST_MAGIC
+            || (_updateBootRequest == UPDATE_BOOT_AFTER_CRASH_MAGIC && BootRecovery::lastBootFailed());
+        _updateBootRequest = 0;
+
         Preferences prefs;
         if (!prefs.begin(PREFERENCES_NAMESPACE_MQTT, true)) return;
         prefs.getBytes(MQTT_PREFERENCES_OTA_STARTS_KEY, &_otaStarts, sizeof(_otaStarts));
         bool cloudEnabled = prefs.getBool(MQTT_PREFERENCES_IS_CLOUD_SERVICES_ENABLED_KEY, !globalCommunityMode);
         prefs.end();
-        if (_otaStarts.count != 1 || !cloudEnabled || globalCommunityMode || BootRecovery::isDegraded() || !SetupCheck::isSetupDone()) return;
+        bool startsAgain = _otaStarts.count == 1;
+        if ((!startsAgain && !requested) || !cloudEnabled || globalCommunityMode || BootRecovery::isDegraded() || !SetupCheck::isSetupDone()) return;
 
-        _otaStarts.count++; // Even if the job does not come back: the boot after this one is a normal one
-        _saveOtaStarts();
-        if (!_otaStartsSaved) return;
+        if (startsAgain) {
+            _otaStarts.count++; // Even if the job does not come back: the boot after this one is a normal one
+            _saveOtaStarts();
+            if (!_otaStartsSaved && !requested) return; // It would be an update boot every time. A request is already cleared
+            _otaStartCountedAtBoot = true;
+        }
         _updateBoot = true;
         _extendOtaDeadline();
         LOG_INFO("Update boot: the web server and the local integrations stay off until the firmware update ends");
     }
 
     bool isUpdateBoot() { return _updateBoot; }
+
+    void restartIntoUpdateBoot(const char* reason) {
+        // Never two in a row, and an update under way has its own restarts
+        if (!_updateBoot && !_isOtaBusy()) _updateBootRequest = UPDATE_BOOT_REQUEST_MAGIC;
+        setRestartSystem(reason);
+    }
 
     // False if the job has no starts left
     static bool _countOtaStart(const char* jobId) {
@@ -2832,7 +2872,7 @@ namespace Mqtt
             snprintf(_otaStarts.jobId, sizeof(_otaStarts.jobId), "%s", jobId);
         }
         if (_otaStarts.count >= OTA_MAX_STARTS) return false;
-        if (underWay && _updateBoot) return true; // Counted at boot
+        if (underWay && _otaStartCountedAtBoot) return true;
         _otaStarts.count++;
         _saveOtaStarts();
         return true;
@@ -4140,7 +4180,6 @@ namespace Mqtt
             LOG_DEBUG("Published OTA status '%s' for job %s", status, jobId);
             if (strcmp(status, "IN_PROGRESS") == 0) return true;
             if (_isJobUnderWay(jobId) && strcmp(status, "FAILED") != 0) _clearOtaStarts();
-            if (_updateBoot && !_isOtaBusy()) setRestartSystem("No firmware update to go on with");
             return true;
         }
         LOG_ERROR("Failed to publish OTA status '%s' for job %s", status, jobId);
@@ -4199,7 +4238,8 @@ namespace Mqtt
         // already marked valid by initArduino() before setup(), so no bootloader
         // rollback fires on failure - a crash during this window is handled by
         // CrashMonitor's application-level rollback instead.
-        while (millis64() - validationStartTime < OTA_VALIDATION_TIMEOUT) {
+        // Not in an update boot, which has no time for it and may have to install the next firmware.
+        while (!_updateBoot && millis64() - validationStartTime < OTA_VALIDATION_TIMEOUT) {
             char otaRemainingHuman[DURATION_FORMAT_BUFFER_SIZE];
             DurationFormat::humanizeDuration(OTA_VALIDATION_TIMEOUT + validationStartTime - millis64(), otaRemainingHuman, sizeof(otaRemainingHuman));
             LOG_DEBUG("OTA validation in progress - %s remaining", otaRemainingHuman);
@@ -4234,6 +4274,13 @@ namespace Mqtt
             LOG_ERROR("OTA validation failed - SHA256 mismatch (expected: %s, current: %s) - firmware rolled back", expectedSha256, currentSha256);
             status = "FAILED";
             reason = "sha256_mismatch_firmware_rollback";
+            return true;
+        }
+
+        if (_updateBoot && !_otaStartCountedAtBoot) { // This firmware crashed, or had to be restarted, before its job got a final status
+            LOG_ERROR("OTA validation failed - the new firmware crashed or ran out of memory");
+            status = "FAILED";
+            reason = "unstable_after_update";
             return true;
         }
 
