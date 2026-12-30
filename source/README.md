@@ -257,7 +257,7 @@ Devices without factory provisioning (community builds) run in local-only mode. 
 PlatformIO with Arduino 3.x framework on ESP32-S3.
 
 **Dependencies:**  
-AdvancedLogger, ArduinoJson, StreamUtils, AsyncTCP, ESPAsyncWebServer, espMqttClient, PubSubClient, eModbus
+AdvancedLogger, ArduinoJson, AsyncTCP, ESPAsyncWebServer, espMqttClient, eModbus
 
 **Tools:**  
 Static analysis (cppcheck, clang-tidy), ESP32 core debugging, PSRAM optimization

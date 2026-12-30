@@ -6,10 +6,8 @@
 #include <AdvancedLogger.h>
 #include <Arduino.h>
 #include <HTTPClient.h>
-#include <PubSubClient.h>
 #include <Preferences.h>
-#include <StreamUtils.h>
-#include <WiFiClient.h>
+#include <Transport/ClientSync.h>
 
 #include "ade7953.h"
 #include "constants.h"
@@ -17,6 +15,7 @@
 #include "customwifi.h"
 #include "customnet.h"
 #include "globals.h"
+#include "reliable_mqtt.h"
 #include "utils.h"
 #include "structs.h"
 #include "utils.h"
@@ -31,10 +30,11 @@
 #define MQTT_CUSTOM_USE_CREDENTIALS_DEFAULT false
 #define MQTT_CUSTOM_USERNAME_DEFAULT "username"
 #define MQTT_CUSTOM_PASSWORD_DEFAULT "password"
+#define MQTT_CUSTOM_KEEPALIVE_SECONDS 15
 
 // Custom MQTT task constants
 #define CUSTOM_MQTT_TASK_NAME "custom_mqtt_task"
-#define CUSTOM_MQTT_TASK_STACK_SIZE (6 * 1024) // Must be bigger than the payload limit. In general never exceeded 4 kB usage
+#define CUSTOM_MQTT_TASK_STACK_SIZE (6 * 1024) // Around 3.5 kB used while connecting and publishing
 #define CUSTOM_MQTT_TASK_PRIORITY 1
 #define CUSTOM_MQTT_TASK_CHECK_INTERVAL (1 * 1000) // Cannot send mqtt messages faster than this (reducing it crashes the system)
 

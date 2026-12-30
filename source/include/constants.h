@@ -131,8 +131,6 @@
 #define FULL_URL_BUFFER_SIZE 512        // For URLs with query parameters and similars
 #define STATUS_BUFFER_SIZE 128          // Generic status messages (e.g., connection status, error messages)
 
-#define STREAM_UTILS_MQTT_PACKET_SIZE 256 // Buffering stream packets instead of sending byte per byte is way more efficient
-
 // Timeouts and intervals
 #define TASK_STOPPING_TIMEOUT (3 * 1000)
 #define TASK_STOPPING_CHECK_INTERVAL 100
