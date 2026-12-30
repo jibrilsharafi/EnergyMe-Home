@@ -159,10 +159,7 @@ namespace Mqtt
     static char _mqttTopicAlarm[MQTT_TOPIC_BUFFER_SIZE];
 
     // Task variables
-    static TaskHandle_t _taskHandle = nullptr;
-    static portMUX_TYPE _taskLock = portMUX_INITIALIZER_UNLOCKED; // For the handle and the two below
-    static volatile bool _taskStopRequested = false;
-    static volatile bool _taskStartAgain = false; // Started again before the stop was complete
+    static SelfEndingTask _task; // Holds the MQTT client while blocked in a connect or in a write
     static uint64_t _lastDataDeadlineMs = 0; // Set by stop() before a restart; 0 when the task stops for good (cloud switched off)
 
     // AWS IoT Jobs OTA task (global to ensure they work and do not get dereferenced)
@@ -258,7 +255,6 @@ namespace Mqtt
         
     // Task management
     static void _startTask();
-    static void _stopTask();
     static void _resetTaskState();
     static void _mqttTask(void *parameter);
     static void _mqttTaskPass();
@@ -478,7 +474,7 @@ namespace Mqtt
     {
         LOG_DEBUG("Stopping MQTT client...");
         _lastDataDeadlineMs = millis64() + MQTT_STOP_PUBLISH_BUDGET_MS;
-        stopTaskGracefully(&_taskHandle, "MQTT task");
+        stopTaskGracefully(&_task.handle, "MQTT task");
         _flushHeldCapture(); // Still there if the task was deleted while blocked in a write
         
         // Queues and the config mutex are kept: other tasks (pushLog from any LOG_*, web handlers
@@ -538,7 +534,7 @@ namespace Mqtt
 
         LOG_DEBUG("Setting cloud services to %s...", enabled ? "enabled" : "disabled");
         
-        _stopTask();
+        _task.stop("MQTT task");
 
         _cloudServicesEnabled = enabled;
         _saveCloudServicesEnabledToPreferences(enabled);
@@ -570,8 +566,8 @@ namespace Mqtt
 
     void requestImmediatePublish()
     {
-        if (_taskHandle == nullptr) return;
-        xTaskNotify(_taskHandle, MQTT_NOTIFY_WAKE_BIT, eSetBits);
+        if (_task.handle == nullptr) return;
+        xTaskNotify(_task.handle, MQTT_NOTIFY_WAKE_BIT, eSetBits);
     }
 
     // Public methods for pushing data to queues
@@ -649,7 +645,7 @@ namespace Mqtt
 
     TaskInfo getMqttTaskInfo()
     {
-        return getTaskInfoSafely(_taskHandle, MQTT_TASK_STACK_SIZE, &_mqttHeartbeat);
+        return getTaskInfoSafely(_task.handle, MQTT_TASK_STACK_SIZE, &_mqttHeartbeat);
     }
 
     TaskInfo getMqttOtaTaskInfo()
@@ -1148,11 +1144,7 @@ namespace Mqtt
 
     static void _startTask()
     {
-        portENTER_CRITICAL(&_taskLock);
-        bool running = _taskHandle != nullptr;
-        _taskStartAgain = running && _taskStopRequested;
-        portEXIT_CRITICAL(&_taskLock);
-        if (running) {
+        if (!_task.canStart()) {
             LOG_DEBUG("MQTT task is already running");
             return;
         }
@@ -1177,25 +1169,12 @@ namespace Mqtt
             MQTT_TASK_STACK_SIZE,
             nullptr,
             MQTT_TASK_PRIORITY,
-            &_taskHandle);
+            &_task.handle);
 
         if (result != pdPASS) {
             LOG_ERROR("Failed to create MQTT task");
-            _taskHandle = nullptr;
+            _task.handle = nullptr;
         }
-    }
-
-    // Waits for the usual quick end, but never deletes the task: blocked in a connect or in a write it
-    // holds the MQTT client, which would then stay locked until a reboot. It ends once that returns.
-    static void _stopTask() {
-        portENTER_CRITICAL(&_taskLock);
-        _taskStopRequested = _taskHandle != nullptr;
-        _taskStartAgain = false;
-        portEXIT_CRITICAL(&_taskLock);
-        for (uint32_t waitedMs = 0; _taskHandle != nullptr && waitedMs < TASK_STOPPING_TIMEOUT; waitedMs += TASK_STOPPING_CHECK_INTERVAL) {
-            delay(TASK_STOPPING_CHECK_INTERVAL);
-        }
-        if (_taskHandle != nullptr) LOG_INFO("MQTT task still busy, it ends on its own");
     }
 
     static void _resetTaskState() {
@@ -1215,10 +1194,9 @@ namespace Mqtt
     {
         LOG_DEBUG("MQTT task started");
 
-        bool ended = false;
-        while (!ended) {
+        do {
             _resetTaskState();
-            while (!_taskStopRequested) _mqttTaskPass();
+            while (!_task.stopRequested) _mqttTaskPass();
 
             _flushHeldCapture(); // An unconfirmed live minute must survive the restart, so before anything that can block
             if (_lastDataDeadlineMs > 0) _publishLastData();
@@ -1227,14 +1205,7 @@ namespace Mqtt
             Tunnel::setCloudConnected(false); // cloud services off: the tunnel's reconnect grace starts now
             Collector::setCloudConnected(false);
             LOG_DEBUG("MQTT task stopping");
-
-            portENTER_CRITICAL(&_taskLock);
-            ended = !_taskStartAgain;
-            _taskStartAgain = false;
-            _taskStopRequested = false;
-            if (ended) _taskHandle = nullptr;
-            portEXIT_CRITICAL(&_taskLock);
-        }
+        } while (!_task.isOver());
         vTaskDelete(nullptr);
     }
 
@@ -1253,7 +1224,7 @@ namespace Mqtt
                 _handleConnecting();
             }
         }
-        if (_taskStopRequested) return; // Cloud switched off during the connect: no minute of after that is captured
+        if (_task.stopRequested) return; // Cloud switched off during the connect: no minute of after that is captured
         _lastConnectedState = connectedNow;
         Tunnel::setCloudConnected(connectedNow);
         if (!connectedNow) Collector::setCloudConnected(false); // link or TCP gone between loops; true comes from _handleConnectedState
@@ -1266,7 +1237,7 @@ namespace Mqtt
         xTaskNotifyWait(0, ULONG_MAX, &notifiedBits,
                         pdMS_TO_TICKS(Tunnel::isActive() || _clientMqtt.hasInbound() ? MQTT_LOOP_INTERVAL_BUSY : MQTT_LOOP_INTERVAL));
 
-        if (notifiedBits & TASK_NOTIFY_SHUTDOWN_BIT) _taskStopRequested = true;
+        if (notifiedBits & TASK_NOTIFY_SHUTDOWN_BIT) _task.stopRequested = true;
     }
 
     // Topic management
@@ -3471,7 +3442,7 @@ namespace Mqtt
             if (currentState == ReliableMqtt::BAD_CREDENTIALS || currentState == ReliableMqtt::UNAUTHORIZED) {
                 LOG_ERROR("MQTT connection failed due to authorization error (%s, %d). Stopping MQTT task; check factory certificates",
                           _getMqttStateReason(currentState), currentState);
-                _taskStopRequested = true;
+                _task.stopRequested = true;
                 return false;
             }
 

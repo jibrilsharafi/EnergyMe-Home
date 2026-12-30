@@ -183,6 +183,21 @@ void printDeviceStatusDynamic();
 
 // FreeRTOS task management
 void stopTaskGracefully(TaskHandle_t* taskHandle, const char* taskName);
+
+// For a task that can block on the network while it holds a lock. stopTaskGracefully() would delete it and
+// leave the lock taken until a reboot; this one ends on its own once unblocked, or starts over if it was
+// started again in the meantime.
+struct SelfEndingTask {
+    TaskHandle_t handle = nullptr;
+    volatile bool stopRequested = false;
+    volatile bool startAgain = false;
+    portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
+
+    bool canStart();                 // True: the caller creates the task. False: there is one, and if stopping it will start over
+    void stop(const char* taskName); // Returns after TASK_STOPPING_TIMEOUT at most, ended or not
+    bool isOver();                   // For the task, once it has stopped: true to delete itself, false to start over
+};
+
 void startMaintenanceTask();
 void stopMaintenanceTask();
 
