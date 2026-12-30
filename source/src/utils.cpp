@@ -655,6 +655,35 @@ void stopTaskGracefully(TaskHandle_t* taskHandle, const char* taskName) {
     }
 }
 
+bool SelfEndingTask::canStart() {
+    portENTER_CRITICAL(&lock);
+    bool running = handle != nullptr;
+    startAgain = running && stopRequested;
+    portEXIT_CRITICAL(&lock);
+    return !running;
+}
+
+void SelfEndingTask::stop(const char* taskName) {
+    portENTER_CRITICAL(&lock);
+    stopRequested = handle != nullptr;
+    startAgain = false;
+    portEXIT_CRITICAL(&lock);
+    for (uint32_t waitedMs = 0; handle != nullptr && waitedMs < TASK_STOPPING_TIMEOUT; waitedMs += TASK_STOPPING_CHECK_INTERVAL) {
+        delay(TASK_STOPPING_CHECK_INTERVAL);
+    }
+    if (handle != nullptr) LOG_INFO("%s still busy, it ends on its own", taskName);
+}
+
+bool SelfEndingTask::isOver() {
+    portENTER_CRITICAL(&lock);
+    bool over = !startAgain;
+    startAgain = false;
+    stopRequested = false;
+    if (over) handle = nullptr;
+    portEXIT_CRITICAL(&lock);
+    return over;
+}
+
 void stopMaintenanceTask() {
     stopTaskGracefully(&_maintenanceTaskHandle, "maintenance task");
 }
