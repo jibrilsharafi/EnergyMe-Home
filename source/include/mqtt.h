@@ -91,6 +91,13 @@
 #define CLOUD_JOBS_REQUEST_RETRY_INTERVAL (10 * 60 * 1000) // Without an answer
 #define CLOUD_JOBS_REQUEST_UNFINISHED_INTERVAL (60 * 1000) // With a job that has to start again
 #define CLOUD_MAX_SILENCE_BEFORE_RESTART_MS (24ULL * 60 * 60 * 1000)
+// Short of memory, the connection fails or drops at the first large message, so no job or command gets through. Only a
+// restart gives the memory back.
+#define CLOUD_MIN_FREE_BLOCK (8 * 1024)
+#define CLOUD_MAX_LOW_MEMORY_BEFORE_RESTART_MS (10 * 60 * 1000)
+// Spaces out the restarts that do not help. Shorter than the 60 minutes after which the cloud gives up on a job, so that
+// a new firmware too short of memory to report anything is still reported as failed in time.
+#define CLOUD_MIN_UPTIME_BEFORE_LOW_MEMORY_RESTART_MS (30 * 60 * 1000)
 #define CLOUD_CLOCK_CHECK_MAX_ROUND_TRIP (10 * 1000) // Half of it is the error, to stay within the ClockTrust tolerance
 #define CLOUD_CLOCK_CHECK_TOKEN_PREFIX "clock-"
 
@@ -265,9 +272,12 @@ namespace Mqtt
     void begin();
     void stop();
 
-    // Decides if this is an update boot, see OTA_MAX_STARTS. Call before the services start
+    // Decides if this is an update boot: see OTA_MAX_STARTS, restartIntoUpdateBoot() and supervise(). Call before the services start
     void checkUpdateBoot();
     bool isUpdateBoot();
+    // For a meter in trouble: the next boot is an update boot, so that the cloud can replace a firmware that never leaves
+    // enough memory. Without a job, a normal boot follows
+    void restartIntoUpdateBoot(const char* reason);
 
     // Called by the maintenance task: whatever stops the cloud side, updates included, is found from outside of it
     void supervise();

@@ -578,13 +578,13 @@ static void _maintenanceTask(void* parameter) {
         // Check heap memory
         if (ESP.getFreeHeap() < MINIMUM_FREE_HEAP_SIZE) {
             LOG_FATAL("Heap memory has degraded below safe minimum (%d bytes): %lu bytes", MINIMUM_FREE_HEAP_SIZE, ESP.getFreeHeap());
-            setRestartSystem("Heap memory has degraded below safe minimum");
+            Mqtt::restartIntoUpdateBoot("Heap memory has degraded below safe minimum");
         }
 
         // Check PSRAM memory
         if (ESP.getFreePsram() < MINIMUM_FREE_PSRAM_SIZE) {
             LOG_FATAL("PSRAM memory has degraded below safe minimum (%d bytes): %lu bytes", MINIMUM_FREE_PSRAM_SIZE, ESP.getFreePsram());
-            setRestartSystem("PSRAM memory has degraded below safe minimum");
+            Mqtt::restartIntoUpdateBoot("PSRAM memory has degraded below safe minimum");
         }
 
         // Check LittleFS memory and clear log if needed

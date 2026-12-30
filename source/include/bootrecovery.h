@@ -39,6 +39,7 @@ namespace BootRecovery
     bool cloudDisabled();
     bool isDegraded();
     bool escalatesAtNextCrash(); // Until markStable()
+    bool lastBootFailed(); // Ended in a crash, or in a restart that nobody asked for
 
     // Call right before any deliberate restart, so the next boot does not count
     // it as unstable. Survives software resets only (RTC memory).
