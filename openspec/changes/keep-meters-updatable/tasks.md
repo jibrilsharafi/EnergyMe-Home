@@ -61,17 +61,20 @@ The rules changed between the drafts, for the reasons in 5.6 and 5.7. The tests 
 
 Real jobs. The internet is cut by pointing the meter to a gateway that does not exist, with the LAN still working.
 
-- [x] 6.1 Crash after 5 minutes while cut off, with a job waiting: update boot, installed, `SUCCEEDED`
+- [x] 6.1 Crash after 5 minutes while cut off, with a job waiting (before the last review fixes, which do not change the rules): update boot, installed, `SUCCEEDED`
 - [x] 6.2 Crash before 3 minutes while cut off: normal boot
 - [x] 6.3 Crash after 3 minutes while connected: normal boot
 - [x] 6.4 Crash at every start of a job: three starts, `FAILED`, no factory reset, the next job installed and `SUCCEEDED`
 - [x] 6.5 7 KB free with a job waiting, uptime shortened: restart after 10 minutes, update boot, installed, `SUCCEEDED`
-- [x] 6.6 Internet cut with 7 KB free, uptime shortened: restart after 10 minutes, update boot, normal boot after 40 seconds as soon as the cloud answers that there are no jobs
-- [ ] 6.7 Internet cut with 14 KB free, uptime shortened
-- [ ] 6.8 New firmware that loses the internet and crashes before it is validated, with another job waiting
+- [x] 6.6 Internet cut with 7 KB free, uptime shortened: restart after 10 minutes, update boot, normal boot about a minute later because the cloud answers that there are no jobs
+- [x] 6.7 Internet cut with 14 KB free in total, uptime shortened: as 6.6. The largest DMA block was 4.6 KB, below the limit of 8, so this is the expected result and not a test of enough memory: that is 6.12
+- [x] 6.8 New firmware that loses the internet and crashes after 4 minutes, before it is validated, with another job waiting: update boot, `FAILED` (`unstable_after_update`) as soon as the internet is back, the next job installed in the same boot and `SUCCEEDED`
 - [ ] 6.9 Final firmware, without test code, installed by a real job
 - [ ] 6.10 Bench test on the Home
 - [x] 6.11 1242 unit tests on the host, builds of the four environments in CI
+- [ ] 6.12 Internet cut with little memory but a largest DMA block above 8 KB, uptime shortened
+- [ ] 6.13 No answer from the cloud for 5 minutes (shortened)
+- [ ] 6.14 Memory leak that grows until nothing is left
 
 ## 7. Final rules on the Home Pro, after 4.8
 
