@@ -88,9 +88,19 @@ Every PR gets a round of **code-review agents** and a **simplification agent** b
 - **Simplification**: spawn an agent to strip comments that restate self-evident code and apply safe structural cleanups, keeping the comments that explain non-obvious *why*. (See the `simplify` skill.)
 - Triage every finding, fix or explicitly document with the reason, then re-run the applicable tests. Only then merge.
 
+## Record the tests in OpenSpec
+
+A pull request gets lost, OpenSpec stays with the code. Tests on a meter, measurements and failed attempts go in the OpenSpec change of that work, `openspec/changes/<name>/`, not only in the pull request. If the work has no change yet, create it.
+
+- **`tasks.md`**: one line per test, with what was done, on which meter, and the result. Also the tests that failed or found a defect, those made with shortened times or test-only builds, and what was not tested (unchecked).
+- **`design.md`**: measurements, choices, what was tried and dropped and why, known limits.
+- Write each result when the test ends, not from memory at the end.
+- When everything is done, move the folder to `openspec/changes/archive/<date>-<name>/`.
+- The repository is public: no data from the meters of real users.
+
 ## Agent behaviour
 
 - **Free to compile.** Run `pio run` after code edits to verify the build whenever useful, without waiting to be asked. OTA/flashing still requires explicit request, except on the two mini PC test bench meters, which the bench agent may flash, reset and test freely.
-- Don't create new files (especially Markdown/docs) unless explicitly asked.
+- Don't create new files (especially Markdown/docs) unless explicitly asked, OpenSpec changes excepted.
 - Don't remove TODO/FIXME comments unless the underlying task is done.
 - Be concise; stick to the request.
